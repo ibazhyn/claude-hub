@@ -1,38 +1,30 @@
 <!-- hub:context-readme -->
-# context/ — знания о ваших проектах
+# context/ — what the hub should know about your projects
 
-Сюда кладите файлы о своих проектах — всё, что хороший новый коллега должен прочитать в первый день.
-При первом запуске хаб прочитает их **один раз**, составит профиль проекта (`project/`) и дальше будет
-опираться на него. Этот README хаб не читает как контекст.
+Put files about your projects here — everything a good new colleague should read on their first day.
+On first run the hub reads them **once**, builds a project profile (`project/`) and relies on it from then
+on. The hub does not ingest this README as context.
 
-## Что положить
-Сколько угодно файлов, на любые темы, например:
-- что за продукт, для кого, из каких модулей состоит;
-- архитектура: сервисы, базы данных, как они связаны, где что лежит;
-- правила и соглашения: стиль кода, как называть коммиты, ветки, код-ревью;
-- **что нельзя ломать никогда** (права доступа, данные клиентов, платежи…);
-- как тестировать и что считается «зелёным»;
-- окружения (локальное, тестовое, продакшен) и **что нельзя проверить локально** (платные сервисы, данные
-  только на проде, устройства);
-- термины и сокращения, которыми вы пользуетесь;
-- любые «особые моменты» — всё, что вы бы объяснили человеку перед первой задачей.
+## What to put here
+Any number of files, on any topic, for example:
+- what the product is, who it is for, which modules it consists of;
+- architecture: services, databases, how they connect, where things live;
+- rules and conventions: code style, commit and branch naming, code review;
+- **what must never break** (access rights, customer data, payments…);
+- how to test and what counts as "green";
+- environments (local, staging, production) and **what cannot be verified locally** (paid services,
+  production-only data, devices);
+- the terms and abbreviations your team uses;
+- any "special cases" — everything you would explain to a person before their first task.
 
-## Форматы
-- Лучше всего `.md`, `.markdown`, `.txt`. PDF хаб прочитает, если сможет. Остальные форматы
-  (картинки, docx, xlsx) он отметит как пропущенные — перенесите их текст в `.md`.
-- Подпапки можно. Имена файлов — любые.
-- **Не кладите сюда пароли, токены и ключи.** Если хаб найдёт такое, он не скопирует это в `project/` и
-  скажет, в каком файле оно лежит.
+## Formats
+- Best: `.md`, `.markdown`, `.txt`. The hub reads PDF if it can. Other formats (images, docx, xlsx) are
+  reported as skipped — move their text into `.md`.
+- Subfolders are fine. File names can be anything.
+- **Do not put passwords, tokens or keys here.** If the hub finds one, it does not copy it into `project/`
+  and tells you which file it is in.
 
-## Как обновлять
-Добавили, изменили или удалили файл — напишите хабу **«обнови контекст»**. Он сравнит файлы с
-`project/CONTEXT_MANIFEST.md` по контрольным суммам и перечитает только новые и изменённые. Если вы
-забудете, он сам заметит расхождение в начале следующего разговора.
-
----
-
-## English
-Put Markdown or text files about your projects here: product, architecture, rules, what must never break,
-how to test, environments, what cannot be verified locally, glossary. The hub ingests them once at setup
-into `project/`, and re-reads only new or changed files when you say "update context" (or when it notices
-drift at the start of a conversation). No secrets here. This README is not ingested.
+## How to update
+Added, changed or removed a file? Tell the hub **"update context"** (the Russian alias «обнови контекст»
+also works). It compares the files with `project/CONTEXT_MANIFEST.md` by checksum and re-reads only the new
+and changed ones. If you forget, it notices the drift at the start of the next conversation by itself.

@@ -1,5 +1,7 @@
 # Claude Hub Starter
 
+> English (canonical, more complete): [README.md](README.md). This Russian quick guide may lag behind it.
+
 Готовая папка-оркестратор для **Claude Desktop → Code**: вы надиктовываете задачи (хоть десять сразу), хаб
 раскладывает их на отдельные сессии, выполняет каждую в свежем контексте, проверяет независимым QA и чинит.
 Он не привязан ни к проекту, ни к стеку — всё о ваших проектах узнаёт при первом запуске из `context/`.
