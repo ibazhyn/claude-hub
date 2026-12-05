@@ -206,7 +206,9 @@ class Net(unittest.TestCase):
         self.assertIn("clean", self.ok("alpha", "net", "lint", "--rev", "HEAD"))
         leak = os.path.join(RUN, "leak.txt")
         self.write(leak, "ok\n" + FAKE_TOKEN + "\nghp_" + "a1" * 18 + "\n")
-        shell = shutil.which("sh") or shutil.which("bash")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import hub_net
+        shell = hub_net.posix_sh()
         if shell:
             code, out, _ = sh([shell, os.path.join(clone, "scripts", "secret-lint.sh"), leak], env=self.env)
             self.assertEqual(code, 1)

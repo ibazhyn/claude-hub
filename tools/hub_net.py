@@ -134,6 +134,30 @@ def ago(seconds):
     return "%dd" % (s // 86400)
 
 
+def posix_sh():
+    """The POSIX shell git itself uses for hooks.
+
+    On Windows, PATH often resolves `bash` to C:\\Windows\\System32\\bash.exe (WSL), which cannot read
+    Windows paths, so prefer Git for Windows' own sh.exe next to `git --exec-path`."""
+    if os.name == "nt":
+        try:
+            p = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, timeout=30)
+            core = p.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            core = ""
+        if core:
+            root = os.path.normpath(os.path.join(core, "..", "..", ".."))
+            for cand in (os.path.join(root, "bin", "sh.exe"), os.path.join(root, "usr", "bin", "sh.exe")):
+                if os.path.isfile(cand):
+                    return cand
+        for name in ("sh", "bash"):
+            found = shutil.which(name)
+            if found and "system32" not in found.lower():
+                return found
+        return None
+    return shutil.which("sh") or shutil.which("bash")
+
+
 def run(args, cwd=None, inp=None, env=None, timeout=120):
     try:
         r = subprocess.run(args, cwd=cwd, input=inp, capture_output=True, env=env, timeout=timeout)
@@ -1619,7 +1643,7 @@ def cmd_doctor(a):
         fake = "API_TOKEN=" + "Zx9" * 10 + "\n"
         blob = git(clone, "hash-object", "-w", "--stdin", inp=fake.encode("utf-8"))
         git(clone, "update-index", "--add", "--cacheinfo", "100644,%s,doctor-fake-token.txt" % blob, env=env)
-        sh = shutil.which("sh") or shutil.which("bash")
+        sh = posix_sh()
         if sh:
             code, out, _ = run([sh, hook], cwd=clone, env=env)
             check(code != 0 and "doctor-fake-token.txt" in out and "Zx9Zx9" not in out,
