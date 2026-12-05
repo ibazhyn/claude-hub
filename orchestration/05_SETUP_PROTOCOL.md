@@ -28,6 +28,8 @@ the next session dispatches them before any new work ("Next session"). Setup nev
 | OS | from the environment; else `<py> -c "import platform; print(platform.system())"` |
 | Python ≥ 3.8 | Windows: try `py -3 --version`, `python --version`, `python3 --version`; macOS/Linux: `python3 --version`, `python --version`. Accept only output matching `Python 3.<minor>` with minor ≥ 8. A command that prints nothing or opens a store page is not Python. |
 | git | `git --version`; `git config --global user.name`; `git config --global user.email` |
+| GitHub CLI (optional) | `gh --version` and `gh auth status` — needed only to **create** a Hub Network board (Step 7a). Output without a version line = missing. Never install or sign in on the user's behalf. |
+| RAM | not here — Step 6b reads it (`tools/hub.py resources`) and picks the resource tier. |
 | context files | `<py> tools/hub.py context-diff --json` (names, bytes, sha256). Without Python: list `context/` with sizes ("Without Python" below). Do not read contents yet. |
 | repositories in the first message | lines like `name — path — purpose`, or any absolute paths |
 | folders already granted to this session | the additional working directories the environment lists (added with `--add-dir` or the Desktop folder picker). Note the paths only: do not read inside them, and never register one before the user confirms it (Step 2) |
@@ -47,9 +49,14 @@ In the user's language. Content:
    terminal — `git config --global user.name "Your Name"` and `git config --global user.email
    "you@example.com"` — because the guard never lets Claude set an identity. A repository with its own
    identity (Step 4) can commit meanwhile; others cannot until it exists.
+5. **Hub Network** (one line, optional, default "no"): "Connect this hub to a network of hubs on other
+   machines? no / create a new one / join an existing one (then its `owner/repo`)." Only when the
+   network is relevant — several machines or people — mention that `create` needs the GitHub CLI signed in
+   (Step 1). The answer is used in Step 7a; it is never asked a second time.
 
 If the first message already named the repositories with valid paths, skip the question entirely (a
-folder merely granted to the session is not named: it is proposed in the question).
+folder merely granted to the session is not named: it is proposed in the question); the network answer is
+then "no" unless the first message asked for it.
 
 **Asking ends the turn.** The question is the whole reply; send it and stop. Until the user answers, only
 Steps 0–1 run: no settings or hook writes, no self-tests (`guard_test.py`, `--selftest`, sample
@@ -150,7 +157,9 @@ convention, regex, examples).
 - Afterwards `<py> tools/hub.py context-diff` must show no drift.
 
 ## Step 6 — wire the machine
-**Hooks** go into `.claude/settings.local.json` (merged as in Step 3). `command` is the bare interpreter;
+**Hooks** go into `.claude/settings.local.json` (merged as in Step 3). With Python, Step 6b.3
+(`tools/hub_hooks.py --merge`) writes the complete hook set in one go — the block below is the reference for
+the core of what it writes, and the fallback when that tool cannot run. `command` is the bare interpreter;
 interpreter flags go into `args` before the script; use the OS-native separator after
 `${CLAUDE_PROJECT_DIR}`.
 
@@ -205,12 +214,77 @@ Leave `context_budget` at its defaults unless the user said the model has a 1M w
 are not active, the contract still binds, and the hub works from the files ("Without Python" below).
 Recommend installing Python 3.8+ and saying "reconfigure" afterwards.
 
+## Step 6b — operations layer (resources, stands, sessions)
+Runs right after the hooks above are verified (same turn; nothing here asks the user anything).
+1. **Prerequisites:** git on PATH; Windows: `powershell` on PATH (stand launcher, process listing);
+   macOS/Linux: `sh`, `ps` and `lsof` (or `pip install psutil`, optional everywhere — the tools fall back to
+   the OS commands without it). Node only if a repository uses Playwright.
+2. **Resource tier:** `<py> tools/hub.py resources --write` → prints total RAM, the tier and its limits and
+   stores `tmp/_hub/resources.json`. Leave `resources.tier` at `auto` unless the user wants fewer parallel
+   stands (a laptop on battery, a shared machine): then pin a tier or set `resources.override`.
+3. **Wire every hook at once:** `<py> tools/hub_hooks.py --merge` writes the complete hook set and the
+   `NODE_OPTIONS` browser throttle into `.claude/settings.local.json` for the interpreter recorded in
+   `control/hub-config.json` → `python_command`, keeping every other key and any hook of the user's own (a
+   backup of the old file goes to `tmp/_hub/`). It replaces the hand-merged block shown above, which stays the
+   reference for what it writes (`<py> tools/hub_hooks.py` prints the block without writing). If the write is
+   refused, the block becomes a follow-up item exactly like a refused Step 3 write.
+4. **Verify:** `<py> tools/hub_hooks.py --check` → `hooks: all wired`; then each of these prints `N/N passed`:
+   `tools/hub_resources.py`, `tools/stand_slot.py`, `tools/stand_reaper.py`, `tools/hub_cleanup.py`,
+   `tools/board.py`, `tools/hub_hooks.py`, `.claude/hooks/session_title_guard.py` (all with `--selftest`).
+   `node --check tools/pw-throttle.cjs` when Node is present. A failure is fixed before setup is complete.
+5. **Desktop app:** session titles follow `🟢 <AREA> — <topic> — part N` (CLAUDE.md §17), where AREA is a
+   repository key; extra area names (a product made of several repositories) go to `sessions.areas`.
+   Rename the setup session itself to `🟢 Hub — setup` if the app allows it.
+6. **Several machines:** run this step on each one; the tier is per machine, the rest of the hub is the same.
+
+## Step 6c — mods (the hub meter inside Claude)
+Runs right after Step 6b, same turn, nothing asked. The mods (`mods/`, `orchestration/09_HUB_MODS.md`) are
+function-hook plugins that draw the hub meter — limits, context vs handoff, agents, stands, chains, network —
+and cost no context tokens. They are optional for the hub's work and never block setup. Installing this hub's
+own mods here is one of the named exceptions to "no new plugins" (CLAUDE.md §20, 08 §9): the user asked for
+setup; nothing else is ever installed this way.
+1. **Skip** when the environment has `HUB_SKIP_MODS=1` or the user said not to install add-ons: record
+   "mods: skipped" for Step 9 and go on.
+2. **Install:** Windows `powershell -ExecutionPolicy Bypass -File tools\install_mods.ps1`; macOS/Linux
+   `bash tools/install_mods.sh`. The installer finds the Claude Code engine (the desktop app's own, else
+   `claude` on PATH), validates the marketplace and each mod first (read-only), adds `mods/` as the folder
+   marketplace `claude-hub-mods`, installs each mod for the user scope and prints what it did. It is
+   idempotent and never removes, disables or changes any other plugin or marketplace; a mod the user
+   disabled stays disabled. `-WhatIf` / `--dry-run` shows the plan and changes nothing.
+3. **Outcome:** exit 0 → "mods: hub-meter installed" for Step 9 (they load in the next session). Exit 3 (no
+   Claude Code engine found) or 1 (a validation or install failure) → a `SETUP` follow-up item "install the
+   mods: <the command>" with the installer's last lines; setup goes on either way. A marketplace held by
+   another hub folder on this machine is left alone (the installer warns); say so in one line — the user
+   decides whether to run it with `-Force` / `--force`.
+4. **Disable later:** `claude plugin disable hub-meter@claude-hub-mods`, or the mod's options
+   (`openOnStart`, `band`, `statusLine`) — `orchestration/09_HUB_MODS.md`.
+
 ## Step 7 — held tasks
 Turn the `held` INBOX rows into a goal and Session MDs now (`hub-intake` up to writing the MDs; rows become
 `session`). The goal file and its `control/OPEN_GOALS.md` row are `PAUSED` with owner `setup` — this
 overrides `hub-intake`'s `LIVE` default: no session drives the goal until the next one takes it over. Do not
 dispatch in the setup session: the guards and folder access load with the next session, which dispatches
 these Sessions before any new work. Keep their paths for Step 8.
+
+## Step 7a — Network (optional; the answer came with Step 2)
+Act on the Step 2 network answer (item 5) — no new question here: *no / create a new network / join an
+existing one* — `orchestration/07_HUB_OF_HUBS.md`.
+- **No** (or no answer, or Step 2 was skipped) → nothing changes: `network.enabled` stays false; one line in `control/DECISIONS.md`.
+  The user can enable it later with `python tools/hub.py net init|join` or by saying "connect the network".
+- **Create** → `<py> tools/hub.py net init --project <slug> --hub-name <name> --schedule`: needs `gh` signed in
+  (`gh auth status`); missing → one sentence on what to install (`gh`, then `gh auth login`), the network stays
+  off, setup continues. A board on another host: add `--remote <url>` of an empty private repository.
+- **Join** → `<py> tools/hub.py net join <url|owner/repo> --hub-name <name> --schedule` (the user must already be a
+  collaborator of the private board).
+- `<name>`: a short ASCII slug unique on the board. **Default: leave `--hub-name` out** — the tool then uses a
+  slug of this computer's name (printed as `hub name: …`), so two machines never pick the same name by
+  accident; pass one only when the user named it or the computer name is not a usable slug. A taken name is
+  refused (never overwritten); `coordinator`, `coord`, `owner`, `all`, `hub`, `hubs`, `template` are reserved.
+  `<slug>`: the project name as an ASCII slug. Never put credentials in a repository URL (refused).
+- Then `<py> tools/hub.py net doctor`; any FAIL goes into the `SETUP` follow-up (Step 8). Both commands are
+  idempotent, add the clone to `write_roots`, register it in `project/REPOSITORIES.md` (`kind: coordination`,
+  `push_policy: coordination`) and write the `network` block of `control/hub-config.json`. Step 9 gains ≤ 3 lines:
+  board and privacy, clone path, hub name, hourly pull, how to invite a second person (`net join`).
 
 ## Step 8 — record (the last writes of setup)
 - `project/PROJECT_PROFILE.md` front matter: `status: CONFIGURED`, `configured_at: <ISO>`, `language`,
@@ -238,6 +312,13 @@ Reply in at most 12 lines, in the user's language:
 - context: N files ingested (skipped ones named);
 - the 3–5 most important invariants learned (ids);
 - the defaults (local commits, never pushed, author, language);
+- the resource tier in one line ("64 GB → large: 4 stands, 2 browsers, 8 agents in parallel") and, in the
+  desktop app, the session colours (🟢 the live session of a chain — write there; 🔵 finished, only your
+  push or check left; no emoji — an older part);
+- the network in one line: off ("say 'connect the network' to join other hubs later") or on (board, hub
+  name, hourly pull — Step 7a, ≤ 3 lines);
+- the mods in one line (Step 6c): "hub meter installed — it opens in the next session (`/meter`)", or
+  skipped / pending with the follow-up;
 - genuine open questions only;
 - a settings write that was refused → exactly what to approve: "in the new session Claude asks once to
   write `.claude/settings.local.json` in this folder (repository access and the guards) — approve it".

@@ -16,8 +16,54 @@ fails, and committed locally. When the context window fills up, the hub hands it
 
 ---
 
+## If you are an AI assistant given this URL
+
+You (Claude, or another assistant) were asked to set up this hub, perhaps with nothing but this link. Follow
+these steps exactly; do not improvise and do not configure the hub from the session you are in now — Claude
+Code loads the hub's `CLAUDE.md`, hooks and settings only in a session opened **inside** the hub folder, and
+setup runs there.
+
+**Computer 1 — the first hub**
+1. **Folder.** Use the folder the user named; otherwise `~/ClaudeHub` (macOS/Linux) or `C:\ClaudeHub`
+   (Windows). It must not exist or be empty, and it must lie outside every git repository (no `.git` in it or
+   any parent folder) and below no folder that holds another `CLAUDE.md`.
+2. **Prerequisites — check, then report what is missing with its install link, before cloning:**
+   `git --version` and `git config --global user.name` / `user.email` (missing → ask the user for them, never
+   invent an identity); Python 3.8+ (`python --version`, `python3 --version` or `py -3 --version`; without it the
+   hub works but has no safety hooks — recommend installing it); Claude Code (the desktop app's **Code** tab or
+   the `claude` CLI); only if the user wants several computers to work together: the GitHub CLI
+   (`gh --version`, `gh auth status`).
+3. **Clone:** `git clone -- https://github.com/ibazhyn/claude-hub.git <folder>`.
+4. **Machine size (optional preview):** from inside `<folder>`, `python tools/hub.py resources` prints the RAM
+   tier (small / medium / large / xlarge) and its limits; setup applies it automatically.
+5. **Tell the user, in their language, in at most six lines:** open `<folder>` as its own project — Claude
+   Desktop → **Code** → **Local** → select the folder (or `cd <folder>` then `claude`), trust the folder, pick
+   the strongest model and the **Auto** permission mode (**Accept edits** if Auto is unavailable); write "hi" or
+   the first tasks; answer setup's single question in one message — repositories as `key — absolute path —
+   purpose`, one per line, plus the network: *no*, *create*, or *join `<owner>/<project>-hubs`*; when setup says
+   it is done, open one more new session in the same folder and write "continue".
+6. **Then stop.** Setup inside the hub does the rest by itself: RAM tier, hooks and their self-tests, the hub
+   meter mod (user scope; `HUB_SKIP_MODS=1` skips it) and, for *create*, the private board
+   `<owner>/<project>-hubs` (`python tools/hub.py net init --project <project> --schedule`, needs `gh` signed in).
+   From this outer session never install plugins, edit `~/.claude` settings, create repositories or push.
+
+**Adding a second (or any further) computer**
+1. On that computer repeat steps 1–5: its own clone in its own folder — two computers never share a hub folder.
+2. The board's owner adds the GitHub account used on that computer as a collaborator of the private
+   `<owner>/<project>-hubs` repository (the same account everywhere → nothing to do).
+3. In the new hub's first session answer the network question with *join `<owner>/<project>-hubs`*; setup runs
+   `python tools/hub.py net join <owner>/<project>-hubs --schedule`. The hub name defaults to a slug of the
+   computer's name, so it is unique per machine; a name already taken on the board is refused, never
+   overwritten — then pass `--hub-name <name>` (e.g. `laptop`). A URL with a token or password in it is refused:
+   authenticate with `gh auth login`, git's credential manager or SSH.
+4. Verify: `python tools/hub.py net doctor` prints only PASS lines and `python tools/hub.py status --brief`
+   shows `network: hub-<name> in <project>-hubs`.
+
+---
+
 ## Contents
 
+- [If you are an AI assistant given this URL](#if-you-are-an-ai-assistant-given-this-url)
 - [Key features](#key-features)
 - [How a request flows](#how-a-request-flows)
 - [Quick start](#quick-start)
@@ -27,6 +73,9 @@ fails, and committed locally. When the context window fills up, the hub hands it
 - [Safety model](#safety-model)
 - [Cost and context discipline](#cost-and-context-discipline)
 - [Autonomous session handoff](#autonomous-session-handoff)
+- [Operating layer: sessions, resources, safety](#operating-layer-sessions-resources-safety)
+- [Cockpit mod: the hub meter](#cockpit-mod-the-hub-meter)
+- [Hub Network (optional)](#hub-network-optional)
 - [Using it well](#using-it-well)
 - [Agent Foreman — portable skills (Agensi)](#agent-foreman--portable-skills-agensi)
 - [FAQ](#faq)
@@ -45,9 +94,21 @@ fails, and committed locally. When the context window fills up, the hub hands it
 | **Independent QA** | A separate reviewer agent checks every acceptance criterion against the real diff and real test runs — never the worker's own summary. |
 | **Automatic repair** | A failed criterion spawns a repair Session (`-R01`, `-R02`) with a fresh worker and a fresh QA pass. After two failed repairs it stops and shows you the evidence. |
 | **Local commits only** | One focused commit per Session, in your repository's own commit style, with your identity. Nothing is pushed unless you ask. |
-| **Safety hooks** | Block force-push, history rewrites, `reset --hard`, author spoofing and writes outside allowed folders. Covered by 217 test cases. |
+| **Safety hooks** | Block force-push, history rewrites, `reset --hard`, author spoofing and writes outside allowed folders — also when wrapped in another shell or the hidden launcher. Covered by 279 test cases. |
 | **Autonomous handoff** | Near the context limit the hub writes a handoff prompt, starts a new background session and stops the old one. |
 | **File-based memory** | Goals, decisions, standing rules, learnings and handoffs live in plain Markdown you can read and edit. |
+| **Session markers** (desktop app) | `🟢` marks the one live session of each chain, `🔵` a finished one waiting only for your push or check, no emoji an older part. A hook refuses a new session with a bad title. |
+| **Desktop auto-handoff** | In Claude Desktop the orchestrator opens the next part itself (on your next message once the context passes the early window), detaches it and retires the old one — no card to click, no scheduled task. |
+| **Sidebar hygiene** | Once a day, sessions idle since before today are archived (never deleted), keeping the latest one per project. |
+| **Resource tiers by RAM** | Parallel stands, headless browsers and agents are sized to the machine (`python tools/hub.py resources`), with per-limit overrides. |
+| **Stand management** | Dev servers start hidden behind a free-RAM gate, take a machine-wide slot, and are stopped automatically when idle. Playwright browsers are throttled machine-wide. |
+| **Disk hygiene** | Merged, idle worktrees and stale stand folders are cleaned automatically; dirty work is archived first; links are never followed. |
+| **No approval prompts** | Agents avoid every action that would make you click "Allow": no foreign process kills, no deletions, no retries of denied actions, files via Write/Edit only. |
+| **Power-loss safety** | Workers commit after every step and keep a progress file; a fresh agent resumes from the last tip after a crash. |
+| **Usage guard** | Near the 5-hour usage limit new work pauses; after the reset it resumes by itself. |
+| **Status board** | One line per work chain (`python tools/board.py`) — a status session sees everything for a few tokens. |
+| **Cockpit mod** (`hub-meter`) | A pane, a status line and an attention row inside Claude itself: 5-hour and weekly limits (per-model weeks too) with reset times, context against the handoff threshold, spend, agents, stands against the RAM tier, your 🟢/🔵 chains and the network. Installed by setup; zero context tokens. |
+| **Hub Network** (optional) | Several hubs on different machines share one private git board: task claims (first pushed claim wins), requests, broadcasts with ACK, reviews, a stale-claim watchdog with takeover, a secret lint on every board commit. Off by default. |
 
 ---
 
@@ -80,7 +141,31 @@ Full procedures: [`CLAUDE.md`](CLAUDE.md) and [`orchestration/`](orchestration/)
 
 ## Quick start
 
-You do not need to be an expert. Follow these steps once.
+You do not need to be an expert. Follow these steps once — or let your Claude do them.
+
+### Fastest: give your Claude the link
+
+Paste this into Claude Code (any folder) or Claude Desktop → Code, replacing the two placeholders:
+
+```text
+Set up Claude Hub from https://github.com/ibazhyn/claude-hub for me.
+1. Clone it into <folder outside any other repository, e.g. ~/ClaudeHub or C:\ClaudeHub>.
+2. Check the prerequisites and tell me what is missing: git (with a global user.name/user.email),
+   Python 3.8+, and — only if I want a Hub Network across machines — the GitHub CLI signed in.
+3. Do not configure anything from this session: tell me how to open the hub folder itself
+   (Claude Desktop → Code → Local → that folder, Auto permission mode, strongest model), where I say "hi".
+My repositories (name — absolute path — what it is):
+<api — /home/me/shop-api — backend>
+```
+
+Claude reads `CLAUDE.md` and loads the hooks only in a session opened **inside** the hub folder, so setup itself
+always runs there (steps 4–6 below): it asks once for whatever is still missing — repositories, and whether
+to connect a Hub Network (no / create / join) — detects the machine's RAM tier, wires the hooks, verifies
+them with self-tests, installs the hub meter mod (`HUB_SKIP_MODS=1` skips it) and tells you to open one
+more session. **Another machine:** repeat on it and answer
+"join" to the network question.
+
+### By hand
 
 1. **Install the prerequisites:** [Git](https://git-scm.com/downloads), [Claude Code](https://claude.com/claude-code)
    (CLI or Claude Desktop → Code), and — recommended — [Python 3.8+](https://www.python.org/downloads/).
@@ -101,7 +186,8 @@ You do not need to be an expert. Follow these steps once.
    or Claude Desktop → **Code** → **Local** → select the folder. Pick the strongest model you have and the
    **Auto** permission mode (background workers cannot ask you for permission). Trust the folder so hooks load.
    If Auto is unavailable, use **Accept edits**: the hub then runs workers one at a time in the foreground.
-5. **Say "hi"** (or give a task right away — it will not be lost). The hub asks once which repositories you use.
+5. **Say "hi"** (or give a task right away — it will not be lost). The hub asks once which repositories you use
+   (and, in one optional line, whether to connect a Hub Network: no / create / join).
    Answer in one message, one line per repository — `key — path — purpose`:
    ```text
    api — /home/me/shop-api — backend
@@ -142,11 +228,15 @@ More samples: [`examples/`](examples/).
 |---|---|---|
 | `CLAUDE.md` | The orchestrator's permanent contract (always loaded by Claude Code). | engine |
 | `.claude/agents/` | Agent definitions: `hub-orchestrator`, `hub-session-worker`, `hub-qa-reviewer`, `hub-context-analyst`. | engine |
-| `.claude/skills/` | Skills: `hub-intake` (requests → Sessions), `hub-setup` (first run, context sync), `hub-handoff`. | engine |
-| `.claude/hooks/` | `safety_guard.py` (git and write guard), `context_budget.py` (context meter), `session_relay.py` (auto-handoff). | engine |
+| `.claude/skills/` | Skills: `hub-intake` (requests → Sessions), `hub-setup` (first run, context sync), `hub-handoff`, `hub-network` (optional Hub Network). | engine |
+| `.claude/hooks/` | `safety_guard.py` (git and write guard), `context_budget.py` (context meter), `session_relay.py` (auto-handoff), `session_title_guard.py` (session markers, daily sidebar reminder). | engine |
 | `.claude/settings.json` | Hook wiring and shared permissions. Machine-specific settings go to `settings.local.json` (git-ignored). | engine |
-| `orchestration/` | Step-by-step procedures: intake, orchestration, Session template, result template, git safety, setup, QA and repair. | engine |
-| `tools/` | `hub.py` (status, ids, context drift), `burn.py` (token spend report), `guard_test.py` + `guard_cases.json`, `model_prices.py`. | engine |
+| `orchestration/` | Step-by-step procedures: intake, orchestration, Session template, result template, git safety, setup, QA and repair, Hub Network (`07_HUB_OF_HUBS.md`), sessions and resources (`08_SESSIONS_AND_RESOURCES.md`). | engine |
+| `mods/` | Claude Code mods (folder marketplace `claude-hub-mods`): `hub-meter`, the cockpit pane and status line (`orchestration/09_HUB_MODS.md`). Installed by `tools/install_mods.ps1` / `.sh`. | engine |
+| `orchestration/templates/hubs-repo/` | Template of the Hub Network's coordination board, seeded by `hub.py net init`. | engine |
+| `tools/` | `hub.py` (status, ids, context drift, resources, `net …` Hub Network), `hub_net.py`, `burn.py` (token spend report), `guard_test.py` + `guard_cases.json`, `net_test.py`, `model_prices.py`; operations: `hub_resources.py`, `hub_hooks.py`, `stand_slot.py`, `stand_reaper.py`, `hub_cleanup.py`, `hub_procs.py`, `board.py`, `start-hidden.ps1` / `.sh`, `pw-throttle.cjs`; mods: `install_mods.ps1` / `.sh`. | engine |
+| `tmp/` | Stand folders of agents and the hub's runtime state `tmp/_hub/` (slots, leases, logs, cleanup archive) — git-ignored. | runtime |
+| `control/network/` | Hub Network local cursor and id log (git-ignored; only when the network is on). | runtime |
 | `context/` | Your notes about your projects; ingested once at setup. | yours |
 | `project/` | Generated project profile: repositories, invariants, conventions, glossary, your standing rules, learnings. | state |
 | `control/` | Ledgers: INBOX, open goals, goal files, decisions, ids, locks, next-session prompt, `hub-config.json`. | state |
@@ -156,8 +246,9 @@ More samples: [`examples/`](examples/).
 | `archive/` | Archived ledgers and finished work. | state |
 | `examples/` | Sample messages, a Session file and a repair Session. | docs |
 
-**Upgrading:** replace the engine (`CLAUDE.md`, `.claude/`, `orchestration/`, `tools/`, `README*`) and keep the
-state (`project/`, `control/`, `tasks/`, `results/`, `context/`, `archive/`).
+**Upgrading:** replace the engine (`CLAUDE.md`, `.claude/`, `orchestration/`, `tools/`, `mods/`, `README*`) and keep the
+state (`project/`, `control/`, `tasks/`, `results/`, `context/`, `archive/`); then run `tools/install_mods.*` once
+(a new mod in `mods/` gets installed; existing ones are read from the folder).
 
 ---
 
@@ -168,6 +259,10 @@ state (`project/`, `control/`, `tasks/`, `results/`, `context/`, `archive/`).
 - **Python 3.8+** (standard library only, no `pip install`) — recommended. It powers the safety hooks, the
   context meter, the auto-handoff and `tools/hub.py`. Without Python the hub still works, but without the
   hooks and the status/id tools.
+- **Operations layer:** Windows needs PowerShell (always present); macOS/Linux need `sh`, `ps` and `lsof`.
+  `psutil` is used when installed but never required. Node only if your projects use Playwright.
+- **Hub Network (optional):** the GitHub CLI (`gh`) signed in (`gh auth login`) to *create*
+  the private board; joining, or a board on another git host (`--remote <url>`), needs only git.
 - No API key, server, database or external service.
 
 ---
@@ -179,8 +274,13 @@ The hub assumes agents make mistakes and puts hard limits in code, not only in p
 - **Git guard** (`.claude/hooks/safety_guard.py`, a PreToolUse hook for Bash and PowerShell) denies:
   force-push, push to redirected targets, `reset --hard`, `clean`, `stash`, `rebase`, `commit --amend` and other
   history rewrites, author or identity overrides (`--author`, `-c user.*`, `GIT_AUTHOR_*`), and commit messages
-  that leak internal hub ids. It also blocks writes outside the configured `write_roots`.
-- **Tested:** `python tools/guard_test.py` runs 217 cases across 50 command families (deny and allow).
+  that leak internal hub ids. It also blocks writes outside the configured `write_roots`. Wrappers do not hide a
+  command: `bash -c`, `powershell -Command`, `cmd /c`, `Start-Process`, `nohup`/`setsid` and the hub's own hidden
+  launcher (`tools/start-hidden.*`, whose wrapped command is judged by every rule; a look-alike launcher is denied).
+- **Tested:** `python tools/guard_test.py` runs 279 cases across 97 command families (deny and allow) and
+  checks that the launcher allow rules in `.claude/settings.json` name only the literal `tools/start-hidden.*`.
+- **Stands are yours to keep.** `tools/stand_reaper.py` stops only servers the hub's launcher started and
+  recorded (`tmp/_hub/stands/`); your own terminals and editors are never touched, even inside `worktrees/`.
 - **Push is yours.** Commits stay local. A push happens only when you ask and the repository's `push_policy`
   allows it — and Claude Code still asks you to confirm it.
 - **Your identity.** Commits use the identity recorded at setup for each repository; the hub never sets or
@@ -235,6 +335,126 @@ List or open the new session with `claude agents` / `claude attach <id>`. Config
 Dry run: `HUB_RELAY_DRY_RUN=1`. Self-test: `python .claude/hooks/session_relay.py --selftest`.
 Limits: a background session cannot answer permission prompts, so `ask` rules (for example `git push`) still
 wait for you; the old window stays open but idle.
+
+**In Claude Desktop** a background CLI session would not show in the sidebar, so the relay stands down there
+and the orchestrator hands off the app's way: from the early window (250k on a 1M model) it starts the next
+part on the first turn your own message begins — the only kind of turn on which the app allows it — titled
+`🟢 <project> — <topic> — part N+1`, detaches it and drops the 🟢 from the old part. If the threshold is
+crossed on a turn you did not begin, you see one red line with the full prompt at the top of the reply, and
+the new part starts on your next message. Scheduled tasks never open sessions.
+
+---
+
+## Operating layer: sessions, resources, safety
+
+Full procedures: [`orchestration/08_SESSIONS_AND_RESOURCES.md`](orchestration/08_SESSIONS_AND_RESOURCES.md);
+the contract: `CLAUDE.md` §17–§25.
+
+**Session colours (Claude Desktop sidebar)**
+
+| title | meaning |
+|---|---|
+| `🟢 <project> — <topic> — part N` | the live session of a chain — write here |
+| `🔵 <project> — <topic> — part N` | finished; only your push or check is left |
+| `<project> — <topic> — part N` | an older part, superseded — a message sent there is routed to the live part |
+
+**Resource tiers** — picked from total RAM, shown by `python tools/hub.py resources`:
+
+| tier | RAM | stands at once | free RAM needed to start a stand | browsers × pages | parallel agents | idle stand stopped after |
+|---|---|---|---|---|---|---|
+| small | ≤ 16 GB | 1 | 3 GB | 1 × 1 | 2 | 5 min |
+| medium | ≤ 32 GB | 2 | 6 GB | 1 × 2 | 4 | 5 min |
+| large | ≤ 64 GB | 4 | 12 GB | 2 × 2 | 8 | 5 min |
+| xlarge | > 64 GB | 6 | 20 GB | 3 × 3 | 12 | 10 min |
+
+Override in `control/hub-config.json`:
+`"resources": {"tier": "auto", "override": {"max_stands": 3}}` (or `HUB_MAX_STANDS=3` in the environment).
+
+**What runs by itself** (hooks written by `python tools/hub_hooks.py --merge` at setup):
+- SessionStart — title check and the daily sidebar reminder, the resource profile, the stand reaper, the
+  disk cleanup (at most every 6 h);
+- Stop — the session relay (CLI), the stand reaper (at most every 3 min), the disk cleanup;
+- start_session — the title guard;
+- every node process — the Playwright throttle (`NODE_OPTIONS`).
+Logs: `tmp/_hub/*.log`. Check wiring any time with `python tools/hub_hooks.py --check`.
+
+**Several machines:** clone the hub on each, run setup on each; the tier is chosen per machine.
+
+---
+
+## Cockpit mod: the hub meter
+
+A **mod** is a function-hook plugin that runs inside Claude Code itself (desktop app, terminal, IDE) and
+adds nothing to the model's context. The hub ships one, `hub-meter` (`mods/`), and setup installs it:
+
+- **Status line** under the prompt: `5h 34% ↻17:40 · wk 61% ↻Fri 09:00 · ctx 142k/350k · ▶2` — the
+  5-hour and weekly plan limits with local reset times (🟡 from 85 %, 🔴 from 95 %, as the usage guard acts),
+  the context against the handoff threshold, agents running.
+- **Pane "Hub meter"** (opens once per hub session; `/meter` anywhere): ring gauges for the limits and the
+  context (per-model weekly windows as bars, countdowns to each reset), this session's 🟢/🔵 marker and
+  next step from the status board, spend estimate and prompts, agents in flight vs the tier, RAM tier and
+  free RAM, stands up vs `max_stands`, chains that need you, and the Hub Network (pull age, ACKs, reviews,
+  claims) when it is on. Light and dark themes; a missing figure shows `—`.
+- **Attention row** above the prompt, only while something needs you (a limit at 85/95 %, the context in
+  the early-handoff window, RAM under the floor, a broadcast waiting for your ACK).
+
+It only reads the hub's own files and the session's figures: no writes, no processes, no network.
+
+```
+powershell -ExecutionPolicy Bypass -File tools\install_mods.ps1     # Windows (setup runs it)
+bash tools/install_mods.sh                                           # macOS / Linux
+  -WhatIf / --dry-run   show what it would do      HUB_SKIP_MODS=1   skip at setup
+claude plugin disable hub-meter@claude-hub-mods                      # turn it off
+```
+
+Options (`openOnStart`, `band`, `statusLine`), what each section reads and how to write your own mod:
+[`orchestration/09_HUB_MODS.md`](orchestration/09_HUB_MODS.md).
+
+---
+
+## Hub Network (optional)
+
+One hub = one folder on one machine. When you run **several** hubs — two machines, two people, two
+subscription limits — they would otherwise duplicate work, edit the same files and stall when one goes offline.
+The Hub Network connects them through one **private git repository**, the coordination board
+`<project>-hubs`: no server, no CI, just short text commits. Off by default; a hub without it works exactly as
+before.
+
+```
+ owner / coordinator ──► BOARD.md row + REQUESTS.md (+ a letter in control/INBOX/)
+                              │
+        ┌─────────────────────┴─────── <project>-hubs (private, text only, no workflows) ───┐
+        │  hourly pull + session start: python tools/hub.py net sync  →  compact delta       │
+        ▼                                                                                    ▼
+   hub-alpha (machine 1)                                                          hub-beta (machine 2)
+   net claim T-…  (first pushed claim wins)                                      net ack BC-… / net review
+   INBOX row `net: T-…` → Session → worker → QA → repair → local commit → PR    takeover of a stale claim
+   key event → net publish / release  (board files only, never force)           …
+```
+
+What it gives you: a shared BOARD of tasks with **claims** (the first pushed claim wins; the loser is told who
+won), owner **REQUESTS** logged before work, **BROADCASTS** with an ACK table, peer **REVIEWS**, per-hub status
+and PLAN, a **watchdog** (`net stale`: idle claims, idle PRs, silent hubs, unanswered reviews — a script, not
+tokens) with **takeover**, anti-loop rules, a merge queue with optional merge windows, and an optional
+coordinator role. Security: the board is private and never holds a secret — a pre-commit lint (Python and
+POSIX sh) refuses tokens, keys, credentials in URLs and `.env*` files without printing them; the safety guard
+allows only the plain `git push origin main` from the board clone; product repositories stay branch + PR only.
+
+Enable it in three steps:
+
+1. **During setup** answer the one network question (no / create / join), or later say "connect the network".
+2. **Create** (first hub): `python tools/hub.py net init --project <slug> --schedule` — a private
+   GitHub repository through `gh` (or `--remote <url>` for any host), seeded, this hub registered, hourly pull
+   installed.
+3. **Join** (every further hub, after being invited as a collaborator):
+   `python tools/hub.py net join <owner>/<project>-hubs --schedule`.
+4. The hub name defaults to a slug of the computer's name (`--hub-name <name>` to choose; a taken name is
+   refused). A repository URL carrying credentials is refused and never stored.
+
+Check with `python tools/hub.py net doctor` (PASS/FAIL list). Rules: `CLAUDE.md` §16; protocol:
+[`orchestration/07_HUB_OF_HUBS.md`](orchestration/07_HUB_OF_HUBS.md); examples: `examples/02-network-task.md`,
+`examples/03-broadcast.md`. A machine without a hub can still take part: 07 § 10 has the block for
+`~/.claude/CLAUDE.md`.
 
 ---
 

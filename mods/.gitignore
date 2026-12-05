@@ -1,0 +1,4 @@
+# Written by Claude Code each time it loads a mod from this folder (the API's type declarations and a
+# tsconfig.json that extends them); regenerated after every engine update, so never committed.
+*/.claude-plugin/types/
+*/tsconfig.json

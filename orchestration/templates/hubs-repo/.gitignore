@@ -1,0 +1,14 @@
+# The board holds text only. Secrets never enter it - these are refused by the pre-commit lint too.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+# local junk
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp

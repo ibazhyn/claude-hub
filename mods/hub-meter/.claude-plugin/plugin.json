@@ -1,0 +1,28 @@
+{
+  "name": "hub-meter",
+  "version": "1.0.0",
+  "description": "At-a-glance meter: plan limits with reset times, context vs the handoff threshold, spend, agents, stands vs the RAM tier, status board and hub network. Zero context tokens.",
+  "author": { "name": "claude-hub" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "openOnStart": {
+      "type": "string",
+      "title": "Open the pane at session start",
+      "description": "hub: only in a Claude Hub folder (default); always: in every session; never: only with /meter.",
+      "options": ["hub", "always", "never"],
+      "default": "hub"
+    },
+    "band": {
+      "type": "boolean",
+      "title": "Attention row above the prompt",
+      "description": "One row above the prompt only when something needs you: a plan limit at 85/95 %, the context past the early handoff, free RAM under the floor, broadcasts waiting for an ACK.",
+      "default": true
+    },
+    "statusLine": {
+      "type": "boolean",
+      "title": "Status line",
+      "description": "One compact line under the prompt: 5h 34% ↻17:40 · wk 61% ↻Fri 09:00 · ctx 142k/350k · ▶2.",
+      "default": true
+    }
+  }
+}

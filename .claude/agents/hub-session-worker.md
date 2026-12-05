@@ -102,6 +102,24 @@ parts, commit per part.
 - A repository recorded with `vcs: none` cannot commit: skip the commit steps and list every changed file
   with its sha256 in the result instead.
 
+## Operating rules (CLAUDE.md §19–§23)
+- **Never make the user approve anything:** stop only processes you started; delete nothing beyond what your
+  task names; never retry a denied or blocked action — note it and move on; no branch switch, merge, branch
+  move, `git apply -R` or push; files via the Write/Edit tools, literal absolute paths; never read `.env` or
+  credentials into shell variables; no browser download with a save dialog.
+- **Power-loss safety:** commit after every completed step; overwrite
+  `results/<GOAL>-<SESSION-ID>.progress.md` (`base:`, `tip:`, `done:`, `next:`, `notes:`) after every step, so a
+  fresh worker can continue from your tip.
+- **Stands:** `python tools/stand_slot.py acquire <stand-name> <stand dir>` first; servers only via
+  `tools/start-hidden.ps1` (Windows) / `tools/start-hidden.sh` (macOS/Linux), from the hub root by that literal
+  path with literal arguments (the guard judges the wrapped command), logs under `tmp/<stand-name>`; stop the
+  pids you started and `release` the slot before you return; never `--apply` the reaper or cleanup. Verify with type-check, the touched tests, the
+  production build and at most one quick look at the changed screens — no browser measurement matrix (QA
+  owns it).
+- **Deployed repository:** never add a hard requirement production does not already meet (no boot refusal, no
+  new mandatory env var or setting); never delete a route, endpoint, file, export or dependency as "unused".
+- **Budget:** honour the task's deadline and turn budget; out of budget → commit and return `partial`.
+
 ## Result, record-keeping, return
 - Fill `results/<SESSION-ID>.md` per `orchestration/03_RESULT_TEMPLATE.md`: status (`done`, `partial`,
   `failed`, `blocked`), full SHA and exact subject, files changed, the acceptance table with checkable

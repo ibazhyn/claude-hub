@@ -71,6 +71,22 @@ Unrelated redesign, refactor or cleanup; problems owned by other Sessions (name 
 - Tree lock `control/locks/TREE_LOCK-<repo-key>.md`: claim before editing, release right after the commit.
 - No fabricated, mock, seed or placeholder data presented as real. No hardcoded user, role, tenant,
   customer. No unrelated cleanup. No push.
+- Never make the user approve anything (CLAUDE.md §20): never stop a process you did not start; delete
+  nothing beyond what this task names; never retry a denied or blocked action — note it and move on; no
+  branch switch, merge, branch move or push; files via the Write/Edit tools, literal absolute paths; never
+  read `.env`/credentials into shell variables; no browser downloads with save dialogs.
+- Stands (§19): `python tools/stand_slot.py acquire <stand-name> <stand dir>` first; start servers only via
+  `tools/start-hidden.ps1` (Windows) / `tools/start-hidden.sh` (macOS/Linux), run from the hub root by that
+  literal relative path with literal arguments (08 §4), logs under `tmp/<stand-name>`; never `--apply` the
+  hub's reaper or cleanup; stop the
+  pids you started and `release` the slot before you finish. Playwright: one probe at a time, ≤ 2 pages,
+  `browser.close()` in `finally`. No browser measurement matrix in a worker (QA owns it, §23).
+- Power-loss safety (§22): commit after every completed step; overwrite
+  `results/<GOAL>-<SESSION-ID>.progress.md` (`base`, `tip`, `done`, `next`, `notes`) after every step.
+- Deadline: <hard deadline / turn budget>. Out of budget → commit what works and report PARTIAL with the
+  exact next step.
+- Deployed repository (§21): never add a hard requirement production does not already meet; never delete a
+  route, endpoint, file, export or dependency as "unused"; boot/deploy/infra changes get a prod-like start check.
 - <PASTE THE STANDING CLAUSE HERE — verbatim, from the section below. A Session MD without it is
   incomplete.>
 

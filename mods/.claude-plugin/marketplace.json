@@ -1,0 +1,14 @@
+{
+  "name": "claude-hub-mods",
+  "owner": { "name": "claude-hub" },
+  "metadata": {
+    "description": "Mods of the Claude Hub: function-hook plugins that run inside Claude Code and cost no context tokens."
+  },
+  "plugins": [
+    {
+      "name": "hub-meter",
+      "source": "./hub-meter",
+      "description": "At-a-glance meter: plan limits with reset times, context vs the handoff threshold, spend, agents, stands vs the RAM tier, status board and hub network."
+    }
+  ]
+}

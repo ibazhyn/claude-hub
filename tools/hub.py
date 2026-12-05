@@ -19,6 +19,9 @@
         receive the same id before either has written a file. --peek shows the id without allocating it.
   python tools/hub.py context-diff [--json]
         new / changed / removed files in context/ versus project/CONTEXT_MANIFEST.md (sha256).
+  python tools/hub.py resources [--json] [--write]
+        total/free RAM, the resource tier and its effective limits (stands, free-RAM floor, browser slots,
+        parallel agents, stand idle minutes) - see tools/hub_resources.py.
 """
 import argparse
 import datetime
@@ -381,6 +384,9 @@ def cmd_status(a):
             print("handoff: " + ("none pending" if ho["empty"] else
                                  "%s in NEXT-SESSION-PROMPT.md, updated %s ago -> offer to resume"
                                  % (", ".join(ho["sections"]), ho["age"])))
+        net_line = network_line()
+        if net_line:
+            print(net_line)
         return
 
     print("== hub ==  %s" % HUB)
@@ -454,6 +460,34 @@ def cmd_status(a):
     sizes, limit = ledger_sizes()
     print("== ledgers ==  (archive threshold %s KB)" % limit)
     print("  " + " | ".join("%s %.1f KB%s" % (n, kb, " -> ARCHIVE done rows" if big else "") for n, kb, big in sizes))
+    res = resources_line()
+    if res:
+        print("== resources ==  (CLAUDE.md §19; details: hub.py resources)\n  " + res)
+    net_line = network_line()
+    if net_line:
+        print("== network ==  (CLAUDE.md §16)\n  " + net_line[len("network: "):])
+
+
+def resources_line():
+    """One line: RAM tier and the limits the orchestrator obeys; None when the tier cannot be read."""
+    try:
+        import hub_resources
+        p = hub_resources.profile()
+        lim = p["limits"]
+        return "RAM %.1f GB -> tier %s (%s): %s stands, %s parallel agents, %s x %s browsers" % (
+            p["total_gb"], p["tier"], p["tier_source"], lim.get("max_stands"), lim.get("max_parallel_agents"),
+            lim.get("pw_browsers"), lim.get("pw_pages_per_browser"))
+    except Exception:
+        return None
+
+
+def network_line():
+    """The Hub Network's one status line; None while network.enabled is false (output unchanged then)."""
+    try:
+        import hub_net
+        return hub_net.brief_line()
+    except Exception as e:  # a broken network block must never break the state check
+        return "network: status unavailable (%s) -> python tools/hub.py net doctor" % type(e).__name__
 
 
 # ---------------------------------------------------------------------------------------------- next-id
@@ -574,6 +608,12 @@ def cmd_context_diff(a):
         print("  no drift")
 
 
+def cmd_resources(a):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import hub_resources
+    hub_resources.main((["--json"] if a.json else []) + (["--write"] if a.write else []))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd")
@@ -590,12 +630,20 @@ def main():
     c = sub.add_parser("context-diff")
     c.add_argument("--json", action="store_true")
     c.set_defaults(fn=cmd_context_diff)
+    r = sub.add_parser("resources", help="RAM tier and effective limits (tools/hub_resources.py)")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--write", action="store_true", help="also store tmp/_hub/resources.json")
+    r.set_defaults(fn=cmd_resources)
+
+    # --- Hub Network (CLAUDE.md §16): the `net` group lives in tools/hub_net.py -------------------------
+    import hub_net
+    hub_net.register(sub)
+    # ----------------------------------------------------------------------------------------------------
     a = p.parse_args()
     if not getattr(a, "fn", None):
         p.print_help()
         return 2
-    a.fn(a)
-    return 0
+    return a.fn(a) or 0
 
 
 if __name__ == "__main__":

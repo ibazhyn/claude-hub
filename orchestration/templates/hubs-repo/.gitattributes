@@ -1,0 +1,7 @@
+# Text only, LF everywhere, so every OS sees identical lines (and sh can run the lint script).
+* text=auto eol=lf
+*.sh text eol=lf
+# Append-only files: concurrent appends by two hubs are kept side by side instead of conflicting.
+messages/*.md merge=union
+journal/**/*.md merge=union
+DAILY.md merge=union

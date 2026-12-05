@@ -12,6 +12,12 @@ Thresholds live in control/hub-config.json -> context_budget (shipped for a 200k
 80k / 120k / 140k). Self-calibration: the first time it sees a context above 200k tokens, the window is
 evidently larger, so it rewrites the section to a 1,000,000 window with 150k / 350k / 400k.
 
+Claude desktop app (CLAUDE_CODE_ENTRYPOINT=claude-desktop; HUB_DESKTOP=1/0 forces it): sessions can be
+opened only on a turn the user's own message began, so the hook adds: from prompt_refresh_tokens, keep the
+handoff prompt current plus the agent forecast (agent_forecast_tokens per agent in flight); from
+early_handoff_tokens, "start the next part now" on a user turn or "red line + prompt, wait" on any other turn
+(CLAUDE.md §18). Missing keys derive from handoff_tokens (4/7 and 5/7: 200k / 250k at a 350k handoff).
+
 A spend estimate is added when tools/model_prices.py is importable. It never blocks the turn: any failure
 exits 0 silently and is noted in context_budget.err beside this file. Standard library only; Python 3.8+.
 
@@ -33,7 +39,23 @@ CONFIG = os.environ.get("HUB_BUDGET_CONFIG") or os.path.join(HUB, "control", "hu
 ERRLOG = os.environ.get("HUB_BUDGET_ERRLOG") or os.path.join(HOOK_DIR, "context_budget.err")
 MAXSCAN = 300 * 1024 * 1024
 DEFAULTS = {"context_window": 200000, "warn_tokens": 80000, "handoff_tokens": 120000, "stop_tokens": 140000}
-CALIBRATED = {"context_window": 1000000, "warn_tokens": 150000, "handoff_tokens": 350000, "stop_tokens": 400000}
+CALIBRATED = {"context_window": 1000000, "warn_tokens": 150000, "handoff_tokens": 350000, "stop_tokens": 400000,
+              "prompt_refresh_tokens": 200000, "early_handoff_tokens": 250000, "agent_forecast_tokens": 8000}
+# Derived when absent: prompt_refresh = 4/7 and early_handoff = 5/7 of handoff (200k / 250k at a 350k handoff).
+OPTIONAL = ("prompt_refresh_tokens", "early_handoff_tokens", "agent_forecast_tokens")
+
+
+def is_desktop():
+    """True inside the Claude desktop app (HUB_DESKTOP=1/0 forces either way)."""
+    forced = os.environ.get("HUB_DESKTOP")
+    if forced in ("0", "1"):
+        return forced == "1"
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") == "claude-desktop"
+
+
+def users_turn(prompt):
+    """Heuristic: agent notifications and system events arrive as tagged text; the user's own words do not."""
+    return isinstance(prompt, str) and not prompt.lstrip().startswith("<")
 CALIBRATE_ABOVE = 200000
 
 
@@ -64,10 +86,17 @@ def load(path):
     b = dict(DEFAULTS)
     sec = cfg.get("context_budget") if cfg else None
     if isinstance(sec, dict):
-        for k in DEFAULTS:
+        for k in tuple(DEFAULTS) + OPTIONAL:
             if isinstance(sec.get(k), (int, float)) and sec.get(k) > 0:
                 b[k] = int(sec[k])
-    return cfg, b
+    return cfg, complete(b)
+
+
+def complete(b):
+    b.setdefault("prompt_refresh_tokens", b["handoff_tokens"] * 4 // 7)
+    b.setdefault("early_handoff_tokens", b["handoff_tokens"] * 5 // 7)
+    b.setdefault("agent_forecast_tokens", 8000)
+    return b
 
 
 def calibrate(path, cfg):
@@ -135,9 +164,37 @@ def scan(tp):
     return ctx, len(seen), cost
 
 
-def advise(ctx, calls, cost, b, calibrated_now):
+DESKTOP_START = (" DESKTOP APP: the app lets you open a session only on a turn the user's own message began%s. "
+                 "Run the hub-handoff skill (section 'Desktop app') NOW, before answering anything else: refresh "
+                 "the handoff, start_session (initiation user_asked, fresh context, title "
+                 "'\U0001F7E2 <AREA> — <topic> — part N+1', the full NEXT-SESSION-PROMPT as prompt), "
+                 "detach_session it, drop the \U0001F7E2 from this session's title, then only forward stragglers. "
+                 "Never a scheduled task, cron or routine.")
+DESKTOP_WAIT = (" DESKTOP APP: this turn was not begun by the user's message, so start_session will be refused: "
+                "launch only what the goal strictly needs, keep the handoff current, put ONE red line plus the full "
+                "copy-paste prompt at the TOP of the reply, and start the next part on the user's next message.")
+
+
+def advise_desktop(ctx, b, user):
+    """Extra guidance for the Claude desktop app (sessions are opened with start_session, not by the relay)."""
+    if ctx >= b["early_handoff_tokens"]:
+        if user:
+            return DESKTOP_START % " - THIS turn is one"
+        return DESKTOP_WAIT
+    if ctx >= b["prompt_refresh_tokens"]:
+        return (" Keep control/NEXT-SESSION-PROMPT.md current now, so the handoff takes one call. Forecast: if "
+                "this context plus ~%dk per agent you are about to put in flight would pass %dk, start the next "
+                "part on this user turn instead and launch the wave from there."
+                % (b["agent_forecast_tokens"] // 1000, b["handoff_tokens"] // 1000))
+    return ""
+
+
+def advise(ctx, calls, cost, b, calibrated_now, desktop=False, user=True):
     if ctx < b["warn_tokens"] or not calls:
         return ""
+    if desktop:
+        base = advise(ctx, calls, cost, b, calibrated_now)
+        return base + advise_desktop(ctx, complete(dict(b)), user)
     k = ctx // 1000
     spent = (", ~$%.2f at list price" % cost) if cost is not None else ""
     head = "[context-budget] %dk of a %dk window, %d calls%s." % (k, b["context_window"] // 1000, calls, spent)
@@ -189,7 +246,7 @@ def evaluate(raw, config_path):
                 calibrated_now = True
             except Exception as e:
                 note("calibration failed: %s" % e)
-    text = advise(ctx, calls, cost, b, calibrated_now)
+    text = advise(ctx, calls, cost, b, calibrated_now, desktop=is_desktop(), user=users_turn(ev.get("prompt", "")))
     if not text:
         return ""
     return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
@@ -256,6 +313,20 @@ def selftest():
         with open(cfg_path, encoding="utf-8") as fh:
             untouched = fh.read() == broken
         results.append(("250k with an unreadable config: never rewritten", untouched and "Keep raw output" in out))
+        b1m = complete(dict(CALIBRATED))
+        cli = advise(260000, 5, None, b1m, False, desktop=False)
+        results.append(("CLI: no desktop guidance", "DESKTOP" not in cli))
+        results.append(("desktop 210k: refresh the prompt + agent forecast",
+                        "Forecast" in advise(210000, 5, None, b1m, False, desktop=True)))
+        results.append(("desktop 260k on the user's turn: start the next part now",
+                        "start_session" in advise(260000, 5, None, b1m, False, desktop=True, user=True)))
+        results.append(("desktop 260k on an agent note: red line, wait for the user",
+                        "will be refused" in advise(260000, 5, None, b1m, False, desktop=True, user=False)))
+        results.append(("user-turn heuristic", users_turn("continue please") and not users_turn("<task-notification>")))
+        old_cfg = complete({"context_window": 1000000, "warn_tokens": 150000, "handoff_tokens": 350000,
+                            "stop_tokens": 400000})
+        results.append(("older config without the new keys derives 200k / 250k",
+                        old_cfg["prompt_refresh_tokens"] == 200000 and old_cfg["early_handoff_tokens"] == 250000))
         env = dict(os.environ, HUB_BUDGET_CONFIG=cfg_path, HUB_BUDGET_ERRLOG=os.path.join(tmp, "err.txt"),
                    PYTHONDONTWRITEBYTECODE="1")
         for label, payload in (("garbage input: exit 0, silent", b"this is not json {"),

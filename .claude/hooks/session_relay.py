@@ -14,7 +14,12 @@ Stop only relays when the handoff is fresh (NEXT-SESSION-PROMPT.md modified with
 model always writes the real handoff first; PreCompact is the mechanical fallback and relays regardless.
 
 Config (all optional) in control/hub-config.json -> "relay":
-  enabled (true), command (["claude","--bg"]), extra_args ([]), stale_minutes (30), fresh_minutes (20).
+  enabled (true), command (["claude","--bg"]), extra_args ([]), stale_minutes (30), fresh_minutes (20),
+  desktop_mode ("app"). Inside the Claude desktop app (CLAUDE_CODE_ENTRYPOINT=claude-desktop; HUB_DESKTOP=1/0
+  forces it) with desktop_mode "app" the hook never launches a CLI session - it would not appear in the app's
+  sidebar - and never blocks a compaction: past the stop threshold it blocks the Stop once per session with
+  the desktop handoff instruction (start_session on the user's own turn; CLAUDE.md §18). desktop_mode "cli"
+  keeps the background-CLI relay inside the app too.
 HUB_RELAY_DRY_RUN=1 -> do everything except launching; the command is written to the relay file.
 Never raises: failures go to session_relay.err beside this file and the session continues normally.
 Self-test: python .claude/hooks/session_relay.py --selftest
@@ -26,7 +31,23 @@ HOOK_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HOOK_DIR)
 DEFAULT_HUB = os.path.dirname(os.path.dirname(HOOK_DIR))
 RELAY_DEFAULTS = {"enabled": True, "command": ["claude", "--bg"], "extra_args": [], "stale_minutes": 30,
-                  "fresh_minutes": 20}
+                  "fresh_minutes": 20, "desktop_mode": "app"}
+DESKTOP_REASON = ("[session-relay] Past the stop threshold in the Claude desktop app. A background CLI session would "
+                  "not appear in the app's sidebar, so the relay does not launch one here. Hand off the desktop way "
+                  "(hub-handoff skill, section 'Desktop app'): refresh control/NEXT-SESSION-PROMPT.md and the goal "
+                  "file; if this turn was begun by the user's own message, start the next part now with "
+                  "start_session (initiation user_asked, title '🟢 <AREA> - <topic> - part N+1'), detach it, "
+                  "drop the green marker from this session's title and stop; otherwise put one red line plus the "
+                  "full copy-paste prompt at the TOP of your reply and start the session on the user's next "
+                  "message. Never a scheduled task, cron or routine.")
+
+
+def is_desktop():
+    """True inside the Claude desktop app (or when HUB_DESKTOP=1 forces it; HUB_DESKTOP=0 forces CLI)."""
+    forced = os.environ.get("HUB_DESKTOP")
+    if forced in ("0", "1"):
+        return forced == "1"
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") == "claude-desktop"
 
 
 def note(hub, why):
@@ -97,6 +118,22 @@ def relay(ev, hub, dry):
     r, stop = load_cfg(hub)
     if not r.get("enabled") or ev.get("agent_id"):   # never relay a subagent
         return ""
+    if is_desktop() and r.get("desktop_mode", "app") == "app":
+        # The app's own start_session is the only supported way to open a visible next part: nudge once per
+        # session at the stop threshold, never launch, never block a compaction.
+        if event != "Stop" or ev.get("stop_hook_active"):
+            return ""
+        if (context_tokens(tp) if tp and os.path.isfile(tp) else 0) < stop:
+            return ""
+        mark = os.path.join(hub, "control", "handoff", "DESKTOP-NUDGED-%s" % session[:64].replace(os.sep, "_"))
+        if os.path.exists(mark):
+            return ""
+        try:
+            os.makedirs(os.path.dirname(mark), exist_ok=True)
+            open(mark, "w").close()
+        except Exception as e:
+            note(hub, "desktop marker: %s" % e)
+        return json.dumps({"decision": "block", "reason": DESKTOP_REASON})
     if event == "PreCompact":
         if ev.get("trigger", "auto") != "auto":
             return ""                                 # a manual /compact is the user's choice
@@ -157,6 +194,8 @@ def selftest():
     import context_budget  # noqa: F401  (must import beside this file)
     tmp = tempfile.mkdtemp(prefix="relay-selftest-")
     res = []
+    saved = os.environ.get("HUB_DESKTOP")
+    os.environ["HUB_DESKTOP"] = "0"
     try:
         os.makedirs(os.path.join(tmp, "control"))
         os.makedirs(os.path.join(tmp, ".claude", "hooks"))
@@ -188,7 +227,20 @@ def selftest():
         res.append(("subagent never relayed", R({"hook_event_name": "PreCompact", "trigger": "auto", "session_id": "e", "agent_id": "x"}) == ""))
         os.utime(os.path.join(tmp, "control", "NEXT-SESSION-PROMPT.md"), (0, 0))
         res.append(("stop_hook_active + stale handoff: no loop", R({"hook_event_name": "Stop", "session_id": "f", "transcript_path": high, "stop_hook_active": True}) == ""))
+        os.environ["HUB_DESKTOP"] = "1"
+        before = sorted(os.listdir(os.path.join(tmp, "control", "handoff")))
+        o = R({"hook_event_name": "Stop", "session_id": "g", "transcript_path": high})
+        res.append(("desktop app: nudges start_session, launches nothing", '"block"' in o and "start_session" in o
+                    and not any(f.startswith("RELAY-") and f not in before
+                                for f in os.listdir(os.path.join(tmp, "control", "handoff")))))
+        res.append(("desktop app: nudged once per session", R({"hook_event_name": "Stop", "session_id": "g", "transcript_path": high}) == ""))
+        res.append(("desktop app: compaction never blocked", R({"hook_event_name": "PreCompact", "trigger": "auto", "session_id": "h"}) == ""))
+        res.append(("desktop app: below threshold silent", R({"hook_event_name": "Stop", "session_id": "i", "transcript_path": low}) == ""))
     finally:
+        if saved is None:
+            os.environ.pop("HUB_DESKTOP", None)
+        else:
+            os.environ["HUB_DESKTOP"] = saved
         shutil.rmtree(tmp, ignore_errors=True)
     bad = sum(0 if ok else 1 for _, ok in res)
     for label, ok in res:

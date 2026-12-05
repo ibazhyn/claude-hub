@@ -7,7 +7,9 @@ decision (deny = the guard printed permissionDecision "deny"; allow = it printed
 The run is hermetic: a sandbox under the system temp directory holds a fake repository (a folder with a
 .git directory) and a private copy of control/hub-config.json with subject_regex and write_roots cleared,
 so the verdicts do not depend on how this hub was configured. A case may merge its own "config" into that
-copy. Placeholders in commands and paths: {HUB} {TEMP} {REPO} {HOME} {ROOT} {SANDBOX} {CLAUDE_PROJECT}.
+copy. Placeholders in commands and paths: {HUB} {TEMP} {REPO} {COORD} {HOME} {ROOT} {SANDBOX}
+{CLAUDE_PROJECT}. {COORD} is a second fake repository that cases register as the Hub Network's coordination
+clone through their "config" (network.enabled + network.repo.local_path).
 
 It also checks coverage: every deny family and every explicit allow that the contract requires must have
 at least one case with that expectation. Exits 1 on any mismatch or gap. Standard library only.
@@ -34,16 +36,20 @@ CASES = os.path.join(HUB, "tools", "guard_cases.json")
 REQUIRED_DENY = [
     "reset-hard", "clean-force", "checkout-discard", "restore-worktree", "stash", "rebase", "commit-amend",
     "push-force", "push-delete", "push-plus-refspec", "push-colon-refspec", "push-redirected", "push-indirect",
-    "branch-D", "filter-branch",
+    "branch-D", "filter-branch", "push-coord-force", "push-coord-other",
     "filter-repo", "update-ref-d", "reflog-expire", "gc-prune", "author-flag", "author-config-flag",
     "author-config-write", "author-env", "no-verify", "rm-rf-repo-root", "rm-rf-dot-git", "rm-rf-home",
     "rm-rf-drive-root", "msg-file", "msg-reuse", "msg-fixup", "msg-squash", "here-string-in-bash",
     "banned-id", "banned-hub-name", "banned-unit-word", "subject-regex", "write-dot-git",
-    "write-outside-roots",
+    "write-outside-roots", "launcher-wrapped", "launcher-unparseable", "launcher-foreign",
+    "start-process-wrapped", "symref-write", "cleanup-apply-subagent", "launcher-nonliteral",
+    "launcher-ps1-all-rules", "wrapper-nonliteral", "program-nonliteral", "git-nonliteral", "git-alias",
 ]
 REQUIRED_ALLOW = [
     "push-plain", "git-options-not-push", "stash-list", "worktree-add", "worktree-remove-temp",
     "worktree-remove-hub", "worktree-prune", "restore-staged", "checkout-b", "conventional-commit", "fail-open",
+    "push-coord-main", "push-product-unchanged", "network-off-unchanged", "commit-board-ids",
+    "launcher-legit", "symref-read", "cleanup-apply-main", "literal-scripting",
 ]
 
 
@@ -86,7 +92,32 @@ def payload_for(case, subst):
         ti = {"file_path": substitute(case["path"], subst), "content": "x"}
     ev = {"session_id": "guard-test", "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": ti,
           "cwd": substitute(case.get("cwd", "{HUB}"), subst)}
+    if case.get("subagent"):   # the fields Claude Code adds when the call comes from a subagent
+        ev["agent_id"] = "guard-test-agent"
+        ev["agent_type"] = "hub-session-worker"
     return json.dumps(ev).encode("utf-8")
+
+
+def check_settings():
+    """Static check of .claude/settings.json: an allow rule may name the hidden launcher only by its literal
+    hub-relative path (tools/start-hidden.*), never behind a wildcard that a look-alike script would match.
+    -> list of problems."""
+    path = os.path.join(HUB, ".claude", "settings.json")
+    if not os.path.isfile(path):   # an engine copy without settings (tools/net_test.py): nothing to check
+        return []
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            allow = (json.load(fh).get("permissions") or {}).get("allow") or []
+    except Exception as e:
+        return ["settings.json unreadable: %s" % e]
+    bad = []
+    for rule in allow:
+        if "start-hidden" not in rule:
+            continue
+        head = rule.split("start-hidden", 1)[0]
+        if "*" in head or not head.endswith(" tools/"):
+            bad.append("allow rule %r: the launcher must be named as the literal path tools/start-hidden.*" % rule)
+    return bad
 
 
 def main():
@@ -106,10 +137,13 @@ def main():
         repo = os.path.join(sandbox, "repo")
         os.makedirs(os.path.join(repo, ".git"))
         os.makedirs(os.path.join(repo, "src"))
+        coord = os.path.join(sandbox, "coord")
+        os.makedirs(os.path.join(coord, ".git"))
+        os.makedirs(os.path.join(coord, "hubs"))
         drive = os.path.splitdrive(HUB)[0]
         claude_base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
         subst = {
-            "{HUB}": fwd(HUB), "{TEMP}": fwd(tempfile.gettempdir()), "{REPO}": fwd(repo),
+            "{HUB}": fwd(HUB), "{TEMP}": fwd(tempfile.gettempdir()), "{REPO}": fwd(repo), "{COORD}": fwd(coord),
             "{HOME}": fwd(os.path.expanduser("~")), "{ROOT}": (drive + "/") if drive else "/",
             "{SANDBOX}": fwd(sandbox),
             "{CLAUDE_PROJECT}": fwd(os.path.join(claude_base, "projects", re.sub(r"[^A-Za-z0-9]", "-", HUB))),
@@ -155,11 +189,13 @@ def main():
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
 
+    settings_bad = check_settings()
     print()
     print("%d/%d cases passed" % (len(cases) - fails, len(cases)))
     print("families: %d deny + %d allow required; %s" % (
         len(REQUIRED_DENY), len(REQUIRED_ALLOW), ("MISSING " + ", ".join(missing)) if missing else "all covered"))
-    return 1 if (fails or missing) else 0
+    print("settings: %s" % ("; ".join(settings_bad) if settings_bad else "launcher allow rules pinned to tools/start-hidden.*"))
+    return 1 if (fails or missing or settings_bad) else 0
 
 
 if __name__ == "__main__":

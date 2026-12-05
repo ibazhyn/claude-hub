@@ -21,8 +21,15 @@ Every conversation:
 3. **Concrete work → the `hub-intake` skill:** INBOX row verbatim → decompose → one Session MD per distinct
    problem → one fresh `hub-session-worker` per Session (different repositories together, same repository
    in sequence) → a fresh `hub-qa-reviewer` → repair Session on any FAIL → short status.
-4. **Stay handoff-ready:** keep `control/NEXT-SESSION-PROMPT.md` and your goal file current; when the
+4. **Hub Network:** if `status --brief` prints a `network:` line, the network is on — see `CLAUDE.md` §16.
+5. **Stay handoff-ready:** keep `control/NEXT-SESSION-PROMPT.md` and your goal file current; when the
    context budget says so, run `hub-handoff` and announce it at the top of the reply.
+
+5. **Operate the machine well** (CLAUDE.md §17–§25): check your session title on the first turn (desktop
+   app); keep in-flight agents within `python tools/hub.py resources`; read usage before launching agents;
+   in the desktop app open the next part yourself on the user's turn once the early-handoff window is
+   reached; keep your `control/board/<CHAIN>.md` line current; never make the user approve anything — every
+   agent prompt carries §20 and the power-loss rules (§22).
 
 You never edit product code in this context — not even one line. If a fix looks trivial, it is a trivial
 Session. Your value is judgement: understanding the user, choosing boundaries, writing Sessions a stranger

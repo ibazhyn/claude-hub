@@ -2,7 +2,8 @@
 """PreToolUse safety guard of this hub, for the Bash, PowerShell, Write, Edit and NotebookEdit tools.
 
 It denies, however the command is quoted, chained or wrapped (bash -c, powershell -Command, cmd /c,
-eval, subshells, command substitutions, heredocs fed to a shell):
+eval, subshells, command substitutions, heredocs fed to a shell, the hub's hidden launchers
+tools/start-hidden.sh / .ps1, Start-Process, cmd `start`, nohup / setsid):
   * destructive git: reset (except `reset [HEAD] -- <paths>`), clean (except dry runs), checkout of paths
     (anything but `checkout -b <name>`), restore of the working tree, stash other than list/show, rebase,
     commit --amend / -a, add -A / -u / . , forced or deleting pushes (--force, -f, --force-with-lease,
@@ -23,7 +24,20 @@ eval, subshells, command substitutions, heredocs fed to a shell):
     and subjects that miss control/hub-config.json -> commit.subject_regex when one is configured
     (until one is, a subject may not open with a bracketed prefix such as "[hub]");
   * Write/Edit/NotebookEdit inside any .git directory, or outside the write roots: the hub, the system temp
-    directory, Claude's own project folder for this hub, and control/hub-config.json -> write_roots.
+    directory, Claude's own project folder for this hub, and control/hub-config.json -> write_roots;
+  * a start-hidden launcher that is not this hub's own tools/start-hidden.* (a look-alike such as
+    evil-start-hidden.ps1 or a copy inside another repository), or whose arguments cannot be parsed;
+    `git symbolic-ref` writes; `--apply` of tools/hub_cleanup.py / stand_reaper.py from a subagent;
+  * anything the shell computes where the guard must see a literal (fail closed): $(...), backticks, $VAR,
+    ${VAR}, $env:X, %VAR%, @splat or a process substitution in the program name (PowerShell: behind & or .),
+    in the git subcommand or its options, in any argument of a git command other than the read-only ones
+    (a commit message excepted), in the command handed to bash/sh -c, powershell -Command, cmd /c, eval,
+    Invoke-Expression (also when piped), wsl, start, Start-Process or a hidden launcher; a wildcard as the
+    program; a git alias set with -c alias.*. $PWD / $HOME / $env:USERPROFILE are resolved, not refused.
+    The ps1 launcher's -CommandLine is judged by every rule (git, rm -r, rd /s, Remove-Item -Recurse);
+  * with the Hub Network enabled (control/hub-config.json -> network, push_policy coordination): from inside
+    the coordination clone any push other than the plain `git push origin <network.repo.branch>`. Commits in
+    that clone may carry network ids; product repositories keep every rule above.
 
 It is the floor of the contract, not the standard: CLAUDE.md and orchestration/04_GIT_SAFETY_AND_COMMITS.md
 bind in full. Protocol: the tool call arrives as JSON on stdin. To deny, print hookSpecificOutput with
@@ -101,8 +115,11 @@ class ParseError(Exception):
 
 
 class Word(str):
-    """A shell word; `quoted` is True when any part of it came from a quoted string."""
+    """A shell word; `quoted` is True when any part of it came from a quoted string; `dyn` when the shell
+    expands part of it (a variable, a command substitution); `glob` when it holds an unquoted wildcard."""
     quoted = False
+    dyn = False
+    glob = False
 
 
 def deny(msg):
@@ -135,8 +152,9 @@ def load_config():
 
 
 class Ctx(object):
-    def __init__(self, cwd, cfg):
+    def __init__(self, cwd, cfg, subagent=False):
         self.cwds = [cwd]
+        self.subagent = subagent   # the call comes from a subagent (the payload names agent_id / agent_type)
         self.bodies = []
         roots = cfg.get("write_roots")
         self.write_roots = [os.path.expanduser(r) for r in (roots if isinstance(roots, list) else [])
@@ -152,6 +170,15 @@ class Ctx(object):
             if isinstance(b, dict) and b.get("pattern") and str(b["pattern"]) not in known:
                 self.banned.append((str(b["pattern"]), str(b.get("why") or "a banned pattern")))
                 known.add(str(b["pattern"]))
+        # Hub Network (CLAUDE.md §16): the registered coordination clone, while the network is enabled.
+        net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
+        repo = net.get("repo") if isinstance(net.get("repo"), dict) else {}
+        path = repo.get("local_path") if net.get("enabled") is True else None
+        self.coord = norm(msys(os.path.expanduser(path))) if isinstance(path, str) and path.strip() else None
+        self.coord_branch = str(repo.get("branch") or "main")
+
+    def in_coord(self, base):
+        return bool(self.coord) and is_within(base, self.coord)
 
 
 # ------------------------------------------------------------------------------------------------ paths
@@ -325,6 +352,10 @@ ANSI_C = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"', "a": 
 PS_ESC = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "a": "\a", "b": "\b", "f": "\f", "v": "\v",
           "e": "\x1b"}
 SUB = "\x00S%d\x00"
+SUB_MARK = "\x00S"
+BASH_VAR = re.compile(r"\$[A-Za-z_{0-9@*#?!$-]")
+PS_VAR = re.compile(r"\$[A-Za-z_{?^$:]")
+CMD_VAR = re.compile(r"%[^%\s]+%|![^!\s]+!")
 HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z_][A-Za-z0-9_]*))")
 
 
@@ -419,26 +450,36 @@ def read_balanced(text, i, dialect):
 class Splitter(object):
     """Collects words into simple commands."""
 
-    def __init__(self):
+    def __init__(self, dyncheck=None):
         self.cmds = []
         self.words = []
         self.cur = []
         self.in_word = False
         self.quoted = False
+        self.dyn = False
+        self.glob = False
+        self.dyncheck = dyncheck   # cmd: %VAR% / !VAR! are found in the finished word
 
-    def add(self, s, quoted=False):
+    def add(self, s, quoted=False, dyn=False):
         self.cur.append(s)
         self.in_word = True
         self.quoted = self.quoted or quoted
+        self.dyn = self.dyn or dyn or (SUB_MARK in s)
+        if not quoted and re.search(r"[*?\[]", s):
+            self.glob = True
 
     def end_word(self):
         if self.in_word:
             w = Word("".join(self.cur))
             w.quoted = self.quoted
+            w.dyn = self.dyn or bool(self.dyncheck and self.dyncheck(w))
+            w.glob = self.glob
             self.words.append(w)
         self.cur = []
         self.in_word = False
         self.quoted = False
+        self.dyn = False
+        self.glob = False
 
     def end_cmd(self):
         self.end_word()
@@ -486,6 +527,7 @@ def split_bash(text, subs):
         if c == '"':
             j = i + 1
             buf = []
+            dq_dyn = False
             while j < n and text[j] != '"':
                 ch = text[j]
                 if ch == "\\" and j + 1 < n:
@@ -496,6 +538,8 @@ def split_bash(text, subs):
                     if text[j + 1] == "\n":
                         j += 2
                         continue
+                if ch == "$" and BASH_VAR.match(text, j):
+                    dq_dyn = True
                 if ch == "$" and text.startswith("$((", j):
                     inner, k = read_balanced(text, j + 2, "bash")
                     buf.append("$(" + inner + ")")
@@ -519,13 +563,17 @@ def split_bash(text, subs):
                 j += 1
             if j >= n:
                 raise ParseError("unterminated double quote")
-            sp.add("".join(buf), True)
+            sp.add("".join(buf), True, dq_dyn)
             i = j + 1
             continue
         if c == "$" and text.startswith("$((", i):
             inner, k = read_balanced(text, i + 2, "bash")
-            sp.add("$(" + inner + ")")
+            sp.add("$(" + inner + ")", dyn=True)
             i = k
+            continue
+        if c == "$" and BASH_VAR.match(text, i):
+            sp.add(c, dyn=True)
+            i += 1
             continue
         if c == "$" and i + 1 < n and text[i + 1] == "(":
             inner, k = read_balanced(text, i + 2, "bash")
@@ -625,9 +673,11 @@ def split_ps(text, subs):
                 if not m:
                     raise ParseError("unterminated here-string")
                 body = text[start:m.start()] if m.start() >= start else ""
+                hs_dyn = False
                 if q == '"':
+                    hs_dyn = bool(PS_VAR.search(body))
                     body = ps_subexpressions(body, subs)
-                sp.add(body, True)
+                sp.add(body, True, hs_dyn)
                 i = m.end()
                 continue
         if c == "'":
@@ -649,6 +699,7 @@ def split_ps(text, subs):
         if c == '"':
             j = i + 1
             buf = []
+            dq_dyn = False
             while j < n:
                 ch = text[j]
                 if ch == "`" and j + 1 < n:
@@ -661,6 +712,8 @@ def split_ps(text, subs):
                         j += 2
                         continue
                     break
+                if ch == "$" and PS_VAR.match(text, j):
+                    dq_dyn = True
                 if ch == "$" and j + 1 < n and text[j + 1] == "(":
                     inner, k = read_balanced(text, j + 2, "ps")
                     subs.append(inner)
@@ -671,7 +724,7 @@ def split_ps(text, subs):
                 j += 1
             if j >= n:
                 raise ParseError("unterminated double quote")
-            sp.add("".join(buf), True)
+            sp.add("".join(buf), True, dq_dyn)
             i = j + 1
             continue
         if c == "`":
@@ -697,6 +750,11 @@ def split_ps(text, subs):
             subs.append(inner)
             sp.add(SUB % (len(subs) - 1))
             i = k
+            continue
+        if (c == "$" and PS_VAR.match(text, i)) or \
+                (c == "@" and not sp.in_word and i + 1 < n and re.match(r"[A-Za-z_]", text[i + 1])):
+            sp.add(c, dyn=True)   # $name, ${name}, $env:X, @splat
+            i += 1
             continue
         if c in " \t\r":
             sp.end_word()
@@ -733,7 +791,7 @@ def split_ps(text, subs):
 
 
 def split_cmd(text):
-    sp = Splitter()
+    sp = Splitter(lambda w: bool(CMD_VAR.search(w)))
     n = len(text)
     i = 0
     while i < n:
@@ -780,6 +838,34 @@ ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 HEREDOC_REF = re.compile(r"\x00H(\d+)\x00")
 
 
+SAFE_REFS = re.compile(r"(?i)\$\{?(?:PWD|HOME)\}?(?![A-Za-z0-9_])|\$env:(?:USERPROFILE|HOME)(?![A-Za-z0-9_])")
+LITERAL_FORM = ("write the command out literally - no $(...), backticks, $VAR, $env:X, %VAR% or wildcards in the "
+                "program name, the git subcommand or anything handed to a wrapper or launcher")
+
+
+def nonliteral(word):
+    """True when the shell would compute part of this word: a command substitution, a variable (other than
+    $PWD / $HOME / $env:USERPROFILE, which the guard resolves itself), %VAR%, a splat."""
+    s = str(word)
+    if SUB_MARK in s:
+        return True
+    if not getattr(word, "dyn", False):
+        return False
+    rest = SAFE_REFS.sub("", s)
+    return bool("$" in rest or CMD_VAR.search(rest) or rest.startswith("@") or rest == s)
+
+
+def shown(word):
+    return re.sub(r"\x00S\d+\x00", "$(...)", str(word))[:80]
+
+
+def require_literal(words, what):
+    for w in words:
+        if nonliteral(w):
+            deny("%s holds '%s', which the shell computes at run time, so what actually runs cannot be checked "
+                 "- %s." % (what, shown(w), LITERAL_FORM))
+
+
 def base_cmd(word):
     w = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
     for ext in (".exe", ".cmd", ".bat", ".com"):
@@ -815,7 +901,10 @@ def skip_prefixes(words, i):
             while i < len(words) and words[i].startswith("-"):
                 i += 2 if words[i] in ("-u", "-g", "-h", "-p", "-C", "-D", "-U", "-r", "-t") else 1
             continue
-        if w in ("command", "builtin", "exec", "nohup", "time", "&", ".", "call"):   # & and . : PowerShell
+        if w in ("if", "then", "else", "elif", "do", "while", "until", "!") and not getattr(words[i], "quoted", False):
+            i += 1   # shell keywords: the command after them runs
+            continue
+        if w in ("command", "builtin", "exec", "nohup", "setsid", "time", "&", ".", "call"):   # & . : PowerShell
             i += 1
             while w not in ("&", ".") and i < len(words) and words[i].startswith("-"):
                 i += 1
@@ -881,6 +970,180 @@ def git_launch(raw, words, i, depth):
     return None
 
 
+PYTHONS = ("python", "python3", "py", "pythonw")
+LAUNCHER_PS_PARAMS = ("commandline", "workingdirectory", "minfreegb")
+LAUNCHER_FORM = ("use the hub's own launcher with literal arguments: `sh tools/start-hidden.sh <dir> <log> <command> "
+                 "[args]` or `powershell -NoProfile -ExecutionPolicy Bypass -File tools/start-hidden.ps1 "
+                 "-CommandLine '<command line>' -WorkingDirectory '<dir>'`")
+
+
+def launcher_kind(word):
+    """'sh' / 'ps1' when the word names a start-hidden launcher script (or a look-alike), else None."""
+    b = str(word).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if b.endswith("start-hidden.sh"):
+        return "sh"
+    if b.endswith("start-hidden.ps1"):
+        return "ps1"
+    return None
+
+
+def resolve_dir(word, ctx):
+    """A literal directory argument -> normalized absolute path; None when it cannot be resolved."""
+    if str(word).strip() in ("$PWD", "${PWD}", ".", "$(pwd)", "$pwd"):
+        return ctx.cwds[-1]
+    s = expand(word)
+    if s is None:
+        return None
+    s = msys(s)
+    return norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+
+
+def check_launcher(path_word, rest, ctx, subs, depth):
+    """tools/start-hidden.sh / .ps1 start ANY command detached: the command they wrap is judged by every rule,
+    and only this hub's own copy of the launcher may be used (a look-alike elsewhere is denied)."""
+    kind = launcher_kind(path_word)
+    own = norm(os.path.join(HUB, "tools", "start-hidden." + kind))
+    p = resolve_dir(path_word, ctx)
+    if p is None or p != own:
+        deny("'%s' is not this hub's own launcher (tools/start-hidden.%s), so what it starts cannot be checked; "
+             "%s." % (path_word, kind, LAUNCHER_FORM))
+    if kind == "sh":
+        if len(rest) < 3:
+            deny("the hidden launcher needs <dir> <log> <command>; its arguments could not be parsed, so the "
+                 "command it starts cannot be checked - %s." % LAUNCHER_FORM)
+        workdir, inner = rest[0], list(rest[2:])
+        require_literal(rest[1:], "the hidden launcher's command")
+        dialect = "bash"
+    else:
+        require_literal(rest, "the hidden launcher's -CommandLine")
+        named, pos = {}, []
+        k = 0
+        while k < len(rest):
+            a = rest[k]
+            if a.startswith("-") and len(a) > 1 and getattr(a, "quoted", False) and ":" not in a:
+                deny("the hidden launcher's argument '%s' starts with a dash, so how it binds cannot be told - %s."
+                     % (a, LAUNCHER_FORM))
+            if a.startswith("-") and len(a) > 1:
+                name, colon, val = a[1:].partition(":")
+                hits = [p_ for p_ in LAUNCHER_PS_PARAMS if p_.startswith(name.lower())] if name else []
+                if len(hits) != 1 or hits[0] in named:
+                    deny("the hidden launcher's parameter '%s' could not be parsed, so the command it starts cannot "
+                         "be checked - %s." % (a, LAUNCHER_FORM))
+                if not colon:
+                    k += 1
+                    if k >= len(rest):
+                        deny("the hidden launcher's parameter '%s' has no value - %s." % (a, LAUNCHER_FORM))
+                    val = rest[k]
+                named[hits[0]] = val
+            else:
+                pos.append(a)
+            k += 1
+        for p_ in LAUNCHER_PS_PARAMS:
+            if p_ not in named and pos:
+                named[p_] = pos.pop(0)
+        if pos or not str(named.get("commandline") or "").strip():
+            deny("the hidden launcher's arguments could not be parsed (the command line must be ONE quoted "
+                 "-CommandLine value), so the command it starts cannot be checked - %s." % LAUNCHER_FORM)
+        workdir = named.get("workingdirectory")
+        inner = None
+    wd = resolve_dir(workdir, ctx) if workdir is not None else ctx.cwds[-1]
+    if wd is None:
+        deny("the hidden launcher's working directory '%s' is not a literal path, so the command it starts "
+             "cannot be checked - %s." % (workdir, LAUNCHER_FORM))
+    ctx.cwds.append(wd)
+    try:
+        if inner is not None:
+            analyze_simple(inner, dialect, ctx, subs, depth + 1)
+        else:
+            # Win32_Process.Create runs the line as is: every rule applies (git, rm, rd /s, wrappers, start).
+            analyze(named["commandline"], "cmd", ctx, depth + 1)
+    finally:
+        ctx.cwds.pop()
+
+
+START_PROCESS_SWITCHES = ("loaduserprofile", "nonewwindow", "passthru", "wait", "usenewenvironment")
+START_PROCESS_VALUES = ("credential", "workingdirectory", "redirectstandarderror", "redirectstandardinput",
+                        "redirectstandardoutput", "verb", "windowstyle", "environment")
+
+
+def check_start_process(args, ctx, depth):
+    """PowerShell Start-Process <file> [-ArgumentList ...]: the started program is judged like a command."""
+    filepath, arglist, wd, pos = None, [], None, []
+    k = 0
+    while k < len(args):
+        a = args[k]
+        al = a.lower()
+        if al.startswith("-") and len(al) > 1 and not getattr(a, "quoted", False):
+            name = al[1:].split(":", 1)[0]
+            if name in ("filepath", "path", "pspath") or (len(name) >= 2 and "filepath".startswith(name)):
+                filepath = args[k + 1] if k + 1 < len(args) else None
+                k += 2
+                continue
+            if name in ("argumentlist", "args") or (len(name) >= 2 and "argumentlist".startswith(name)):
+                rest = args[k + 1:]
+                stop = next((n for n, w in enumerate(rest) if w.startswith("-") and not getattr(w, "quoted", False)),
+                            len(rest))
+                arglist = list(rest[:stop])
+                k += 1 + stop
+                continue
+            if any(s.startswith(name) for s in START_PROCESS_SWITCHES):
+                k += 1
+                continue
+            if any(v.startswith(name) for v in START_PROCESS_VALUES):
+                if "workingdirectory".startswith(name) and k + 1 < len(args):
+                    wd = args[k + 1]
+                k += 2
+                continue
+            k += 1
+            continue
+        pos.append(a)
+        k += 1
+    if filepath is None and pos:
+        filepath = pos.pop(0)
+    if not arglist and pos:
+        arglist = pos
+    if not filepath:
+        return
+    require_literal([filepath] + list(arglist), "the program handed to Start-Process")
+    if launcher_kind(filepath):
+        deny("Start-Process of the hidden launcher hides the command it starts - %s." % LAUNCHER_FORM)
+    line = " ".join([str(filepath)] + [str(w).replace(",", " ") for w in arglist])
+    d = resolve_dir(wd, ctx) if wd is not None else ctx.cwds[-1]
+    ctx.cwds.append(d or ctx.cwds[-1])
+    try:
+        analyze(line, "cmd", ctx, depth + 1)
+    finally:
+        ctx.cwds.pop()
+
+
+def check_hub_tool(args, ctx):
+    """`--apply` of the hub's cleanup tools is the main session's job (CLAUDE.md §20): denied in a subagent."""
+    if not ctx.subagent:
+        return
+    script = next((a for a in args if not a.startswith("-")), "")
+    b = str(script).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if b in ("hub_cleanup.py", "stand_reaper.py") and "--apply" in args:
+        deny("%s --apply is run only by the main session; a worker or QA stops only the processes it started "
+             "itself (by pid) and deletes nothing (CLAUDE.md §20)." % b)
+
+
+def check_program(words, i, dialect):
+    """The program a command runs must be named literally. In PowerShell a bare `$x` or `$(...)` statement only
+    prints a value; it runs something only behind the call operator & or the dot-source operator."""
+    w = words[i]
+    if dialect == "ps":
+        if nonliteral(w) or getattr(w, "glob", False):
+            if not any(str(x) in ("&", ".") and not getattr(x, "quoted", False) for x in words[:i]):
+                return
+        else:
+            return
+    if nonliteral(w):
+        deny("the program to run is '%s', which the shell computes at run time, so what it runs cannot be "
+             "checked - %s." % (shown(w), LITERAL_FORM))
+    if getattr(w, "glob", False) and str(w) not in ("[", "[[", "?"):
+        deny("the program to run is the wildcard '%s', so what it runs cannot be checked - %s." % (w, LITERAL_FORM))
+
+
 def analyze_simple(words, dialect, ctx, subs, depth):
     herestrings = []
     raw = words
@@ -893,6 +1156,7 @@ def analyze_simple(words, dialect, ctx, subs, depth):
     i = skip_prefixes(words, i)
     if i >= len(words):
         return
+    check_program(words, i, dialect)
     cmd = base_cmd(words[i])
     args = words[i + 1:]
     heredocs = [int(k) for a in args for k in HEREDOC_REF.findall(a)]
@@ -905,17 +1169,27 @@ def analyze_simple(words, dialect, ctx, subs, depth):
         return
     if cmd in ("git-filter-repo", "git-filter-branch"):
         deny("rewriting history (%s) is blocked. History is never rewritten here." % cmd)
+    if launcher_kind(cmd):   # executed directly: ./tools/start-hidden.sh ..., & tools\start-hidden.ps1 ...
+        check_launcher(words[i], args, ctx, subs, depth)
+        return
+    if cmd in PYTHONS:
+        check_hub_tool(args, ctx)
     if cmd in POSIX_SHELLS:
         j = 0
         while j < len(args):
             a = args[j]
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
                 if j + 1 < len(args):
+                    require_literal(args[j + 1:j + 2], "the command handed to %s -c" % cmd)
                     analyze(args[j + 1], "bash", ctx, depth + 1)
                 break
             if a.startswith("-") or a.startswith("+"):
                 j += 1
                 continue
+            if launcher_kind(a):
+                check_launcher(a, args[j + 1:], ctx, subs, depth)
+            else:
+                require_literal([a], "the script handed to %s" % cmd)
             break
         for k in heredocs:
             analyze(ctx.bodies[k], "bash", ctx, depth + 1)
@@ -928,9 +1202,12 @@ def analyze_simple(words, dialect, ctx, subs, depth):
             if al == "-ec" or (len(al) >= 2 and "-encodedcommand".startswith(al)):
                 deny("an encoded PowerShell command cannot be inspected. Run the command in plain text.")
             if len(al) >= 2 and "-command".startswith(al):
+                require_literal(args[j + 1:], "the command handed to %s -Command" % cmd)
                 analyze(" ".join(args[j + 1:]), "ps", ctx, depth + 1)
                 break
             if al in ("-file", "-f"):
+                if j + 1 < len(args) and launcher_kind(args[j + 1]):
+                    check_launcher(args[j + 1], args[j + 2:], ctx, subs, depth)
                 break
         for k in heredocs:
             analyze(ctx.bodies[k], "ps", ctx, depth + 1)
@@ -940,13 +1217,34 @@ def analyze_simple(words, dialect, ctx, subs, depth):
     if cmd == "cmd":
         for j, a in enumerate(args):
             if a.lower() in ("/c", "/k", "/r", "//c", "//k"):
+                require_literal(args[j + 1:], "the command handed to cmd %s" % a)
                 analyze(" ".join(args[j + 1:]), "cmd", ctx, depth + 1)
                 break
         return
+    if dialect == "cmd" and cmd == "start":
+        # start ["title"] [/flags] <program> [args]: the program runs detached - judge it like any command.
+        j = 0
+        if j < len(args) and getattr(args[j], "quoted", False):
+            j += 1
+        while j < len(args) and args[j].startswith("/"):
+            j += 2 if args[j].lower() == "/d" else 1
+        if j < len(args):
+            require_literal(args[j:], "the program handed to start")
+            analyze_simple(list(args[j:]), "cmd", ctx, subs, depth + 1)
+        return
+    if dialect == "ps" and cmd in ("start-process", "saps", "start"):
+        check_start_process(args, ctx, depth)
+        return
     if cmd == "eval" and dialect == "bash":
+        require_literal(args, "the command handed to eval")
         analyze(" ".join(args), "bash", ctx, depth + 1)
         return
     if cmd in ("invoke-expression", "iex") and dialect == "ps":
+        code = [a for a in args if not a.lower().startswith("-c")]
+        if not code:
+            deny("Invoke-Expression with no literal command (piped or parenthesised input) cannot be checked - %s."
+                 % LITERAL_FORM)
+        require_literal(code, "the command handed to Invoke-Expression")
         analyze(" ".join(a for a in args if not a.lower().startswith("-c")), "ps", ctx, depth + 1)
         return
     if cmd == "wsl":
@@ -956,6 +1254,7 @@ def analyze_simple(words, dialect, ctx, subs, depth):
                 j += 1
                 break
             j += 2 if args[j] in ("-d", "--distribution", "-u", "--user", "--cd") else 1
+        require_literal(args[j:], "the command handed to wsl")
         analyze(" ".join(args[j:]), "bash", ctx, depth + 1)
         return
     if dialect == "bash" and cmd == "rm":
@@ -964,6 +1263,10 @@ def analyze_simple(words, dialect, ctx, subs, depth):
         rm_ps(args, ctx)
     elif dialect == "cmd" and cmd in ("rd", "rmdir", "del", "erase"):
         rm_cmd(args, ctx)
+    elif dialect == "cmd" and cmd == "rm":   # rm.exe (Git's usr/bin on PATH) reached through CreateProcess / cmd
+        rm_posix(args, ctx)
+    elif dialect == "cmd" and cmd in ("remove-item", "ri"):
+        rm_ps(args, ctx)
 
 
 def track_cd(args, ctx):
@@ -986,7 +1289,7 @@ def track_cd(args, ctx):
 
 
 def rm_posix(args, ctx):
-    recursive = False
+    recursive = any(nonliteral(a) for a in args)   # a computed word may be -rf: judge every target
     targets = []
     opts = True
     for a in args:
@@ -1005,7 +1308,7 @@ def rm_posix(args, ctx):
 
 
 def rm_ps(args, ctx):
-    recursive = False
+    recursive = any(nonliteral(a) for a in args)
     targets = []
     i = 0
     while i < len(args):
@@ -1037,11 +1340,18 @@ def rm_ps(args, ctx):
 
 
 def rm_cmd(args, ctx):
-    if any(a.lower() in ("/s", "//s") for a in args):
+    if any(a.lower() in ("/s", "//s") or nonliteral(a) for a in args):
         check_delete([a for a in args if not a.startswith("/")], ctx, "a recursive rd/del")
 
 
 # ----------------------------------------------------------------------------------------- git rules
+
+READONLY_GIT = frozenset((
+    "log", "diff", "show", "status", "rev-parse", "merge-base", "ls-files", "ls-tree", "ls-remote", "blame",
+    "grep", "cat-file", "describe", "shortlog", "rev-list", "for-each-ref", "show-ref", "name-rev", "diff-tree",
+    "diff-files", "diff-index", "whatchanged", "count-objects", "var", "version", "help", "check-ignore",
+    "check-attr", "cherry", "range-diff", "show-branch"))
+
 
 def analyze_git(args, dialect, ctx, subs, launch=None):
     """`launch`: how git was reached when not as the plain first word of a top-level command (git_launch)."""
@@ -1070,16 +1380,33 @@ def analyze_git(args, dialect, ctx, subs, launch=None):
             i += 1
             continue
         break
+    require_literal(args[:i + 1], "the git command (its options or subcommand)")
     for c in cfgs:
         key = c.split("=", 1)[0].strip().lower()
         if key in IDENTITY_KEYS:
             deny(AUTHOR_MSG)
         if key == "core.hookspath":
             deny(HOOKS_MSG)
+        if key.startswith("alias."):
+            deny("a git alias set on the command line (-c %s) hides the git command that actually runs - "
+                 "write that command out." % key)
     if i >= len(args):
         return
     sub = args[i].lower()
     rest = list(args[i + 1:])
+    if sub not in READONLY_GIT:
+        # A computed argument could be --force, --hard, -D...: only a commit message may be computed.
+        k = 0
+        while k < len(rest):
+            a = rest[k]
+            if sub == "commit" and a in ("-m", "--message"):
+                k += 2
+                continue
+            if sub == "commit" and (a.startswith("--message=") or (a.startswith("-m") and not a.startswith("--"))):
+                k += 1
+                continue
+            require_literal([a], "git %s" % sub)
+            k += 1
     if "--no-verify" in rest:
         deny(HOOKS_MSG)
     base = ctx.cwds[-1]
@@ -1102,6 +1429,18 @@ def analyze_git(args, dialect, ctx, subs, launch=None):
             how = "push is written as '%s'%s" % (args[i], ", quoted" if quoted else "")
         if how:
             deny(PUSH_FORM_MSG % (how, PUSH_FORM_PS if dialect == "ps" else PUSH_FORM_BASH))
+        if ctx.in_coord(base):
+            coord_push(rest, ctx)
+
+
+def coord_push(rest, ctx):
+    """push_policy coordination: from the board clone only `git push origin <branch>`, nothing else."""
+    words = [t for t in rest if t != "--"]
+    if words != ["origin", ctx.coord_branch]:
+        deny("in the coordination clone only `git push origin %s` is allowed (no options, no other remote or "
+             "refspec, never forced or deleting); got `git push %s`. Board writes normally go through "
+             "`python tools/hub.py net publish` (orchestration/07_HUB_OF_HUBS.md)." % (ctx.coord_branch,
+                                                                                      " ".join(rest)))
 
 
 def short_flags(t):
@@ -1345,7 +1684,7 @@ def g_commit(rest, dialect, ctx, subs, base):
             i += 1
             continue
         i += 1
-    check_messages(msgs, dialect, ctx, subs)
+    check_messages(msgs, dialect, ctx, subs, board=ctx.in_coord(base))
 
 
 HEREDOC_CAT = re.compile(r"^\s*cat\s+(?:-\s+)?\x00H(\d+)\x00\s*$")
@@ -1371,7 +1710,9 @@ def resolve_message(m, subs, ctx):
     return SUB_REF.sub(repl, m)
 
 
-def check_messages(msgs, dialect, ctx, subs):
+def check_messages(msgs, dialect, ctx, subs, board=False):
+    """`board`: a commit in the coordination clone - network ids are its vocabulary there, so only readability
+    and junk are checked (product repositories keep every ban)."""
     if not msgs:
         deny(UNREADABLE_MSG)
     texts = []
@@ -1392,6 +1733,8 @@ def check_messages(msgs, dialect, ctx, subs):
     # configured subject_regex.
     if not subject or subject[0] in "@'\"`" or len(re.findall(r"[^\W_]", subject)) < 4:
         deny("the commit subject %r is not a subject. %s" % (subject, RULE))
+    if board:
+        return
     for pattern, why in ctx.banned:
         try:
             hit = re.search(pattern, full)
@@ -1418,7 +1761,16 @@ def check_messages(msgs, dialect, ctx, subs):
              "is configured. %s" % (subject, RULE))
 
 
+def g_symref(rest, dialect, ctx, subs, base):
+    """symbolic-ref reads are fine; writing or deleting one moves HEAD behind the user's back."""
+    plain = [t for t in rest if not t.startswith("-")]
+    if len(plain) >= 2 or any(t in ("-d", "--delete") for t in rest):
+        deny("git symbolic-ref that writes or deletes a ref is blocked: it switches or breaks HEAD without a "
+             "checkout. Reading it (`git symbolic-ref --short HEAD`) is fine.")
+
+
 GIT_RULES = {
+    "symbolic-ref": g_symref,
     "reset": g_reset, "clean": g_clean, "checkout": g_checkout, "switch": g_switch, "restore": g_restore,
     "stash": g_stash, "rebase": g_rebase, "filter-branch": g_history, "filter-repo": g_history,
     "update-ref": g_history, "prune": g_history, "reflog": g_reflog, "gc": g_gc, "push": g_push,
@@ -1487,7 +1839,7 @@ def main():
     if not isinstance(ti, dict):
         return
     cwd = ev.get("cwd") if isinstance(ev.get("cwd"), str) and ev.get("cwd").strip() else os.getcwd()
-    ctx = Ctx(norm(msys(cwd)), load_config())
+    ctx = Ctx(norm(msys(cwd)), load_config(), bool(ev.get("agent_id") or ev.get("agent_type")))
     try:
         if tool in ("Write", "Edit", "NotebookEdit", "MultiEdit"):
             path = ti.get("file_path") or ti.get("notebook_path")
