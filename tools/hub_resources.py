@@ -187,8 +187,35 @@ def limit(name, default=None, hub=None):
         return default
 
 
+def launcher_allowed(name, sec=None):
+    """Is `name` a program the hidden launchers may start? The allowlist and the never-list are the safety
+    guard's (.claude/hooks/safety_guard.py), so the launchers and the guard cannot drift apart; fails closed
+    when the guard cannot be loaded."""
+    try:
+        sys.path.insert(0, os.path.join(HUB, ".claude", "hooks"))
+        import safety_guard as g
+    except Exception:
+        return False
+    sec = load_config() if sec is None else sec
+    allow = sec.get("launcher_allow")
+    if not isinstance(allow, list):
+        allow = g.LAUNCHER_ALLOW_DEFAULT
+    allowed = set(g.base_cmd(str(a)) for a in allow if isinstance(a, str) and a.strip()) - g.LAUNCHER_NEVER
+    name = str(name).strip()
+    if not name or re.search(r"[\\/:]", name):
+        return False
+    return g.base_cmd(name) in allowed
+
+
 def selftest():
     res = []
+    res.append(("launcher: npm allowed by default", launcher_allowed("npm", {})))
+    res.append(("launcher: npm.cmd allowed by default", launcher_allowed("npm.cmd", {})))
+    res.append(("launcher: bash refused", not launcher_allowed("bash", {"launcher_allow": ["bash", "node"]})))
+    res.append(("launcher: a path refused", not launcher_allowed("/usr/bin/node", {})))
+    res.append(("launcher: configured list replaces the default",
+                not launcher_allowed("npm", {"launcher_allow": ["node"]}) and
+                launcher_allowed("pg_ctl", {"launcher_allow": ["pg_ctl"]})))
     res.append(("8 GB -> small", tier_for(8) == "small"))
     res.append(("15.7 GB (16 GB marketed) -> small", tier_for(15.7) == "small"))
     res.append(("31.9 GB -> medium", tier_for(31.9) == "medium"))
@@ -240,9 +267,13 @@ def main(argv=None):
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="print nothing (SessionStart hook)")
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--launcher-check", metavar="PROGRAM",
+                    help="exit 0 when the hidden launchers may start PROGRAM (resources.launcher_allow), else 4")
     a = ap.parse_args(argv)
     if a.selftest:
         return selftest()
+    if a.launcher_check is not None:
+        return 0 if launcher_allowed(a.launcher_check) else 4
     if a.free:
         print("%.1f" % (memory()[1] / GB))
         return 0

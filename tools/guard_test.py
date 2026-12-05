@@ -44,12 +44,16 @@ REQUIRED_DENY = [
     "write-outside-roots", "launcher-wrapped", "launcher-unparseable", "launcher-foreign",
     "start-process-wrapped", "symref-write", "cleanup-apply-subagent", "launcher-nonliteral",
     "launcher-ps1-all-rules", "wrapper-nonliteral", "program-nonliteral", "git-nonliteral", "git-alias",
+    "git-config-override", "git-env", "git-config-write", "git-option-prefix", "send-pack", "git-output",
+    "git-runs-program", "launcher-allowlist", "sub-script", "inline-code", "stdin-shell", "find-exec",
+    "ps-computed-call",
 ]
 REQUIRED_ALLOW = [
     "push-plain", "git-options-not-push", "stash-list", "worktree-add", "worktree-remove-temp",
     "worktree-remove-hub", "worktree-prune", "restore-staged", "checkout-b", "conventional-commit", "fail-open",
     "push-coord-main", "push-product-unchanged", "network-off-unchanged", "commit-board-ids",
-    "launcher-legit", "symref-read", "cleanup-apply-main", "literal-scripting",
+    "launcher-legit", "symref-read", "cleanup-apply-main", "literal-scripting", "git-output-legit", "sub-legit",
+    "git-legit",
 ]
 
 

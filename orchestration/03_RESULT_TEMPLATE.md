@@ -10,8 +10,8 @@ do not also write a second, duplicate verification document unless the repositor
 for one (then point to it).
 
 Every timestamp in it — `started_at`, `finished_at`, the lock-release time under PEER SAFETY — is read from
-the clock at the moment you write it: `python -c "import datetime; print(datetime.datetime.now().astimezone().isoformat(timespec='seconds'))"`,
-or `date -Iseconds` in Bash, `Get-Date -Format o` in PowerShell. Never estimated, never copied.
+the clock at the moment you write it: `date -Iseconds` in Bash, `Get-Date -Format o` in PowerShell (both
+pre-approved; the safety guard refuses inline code such as `python -c`). Never estimated, never copied.
 
 ```markdown
 ---

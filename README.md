@@ -94,7 +94,7 @@ setup runs there.
 | **Independent QA** | A separate reviewer agent checks every acceptance criterion against the real diff and real test runs — never the worker's own summary. |
 | **Automatic repair** | A failed criterion spawns a repair Session (`-R01`, `-R02`) with a fresh worker and a fresh QA pass. After two failed repairs it stops and shows you the evidence. |
 | **Local commits only** | One focused commit per Session, in your repository's own commit style, with your identity. Nothing is pushed unless you ask. |
-| **Safety hooks** | Block force-push, history rewrites, `reset --hard`, author spoofing and writes outside allowed folders — also when wrapped in another shell or the hidden launcher. Covered by 279 test cases. |
+| **Safety hooks** | Block force-push, history rewrites, `reset --hard`, author spoofing and writes outside allowed folders — also when wrapped in another shell or the hidden launcher, which starts only allow-listed programs. Covered by 459 test cases. |
 | **Autonomous handoff** | Near the context limit the hub writes a handoff prompt, starts a new background session and stops the old one. |
 | **File-based memory** | Goals, decisions, standing rules, learnings and handoffs live in plain Markdown you can read and edit. |
 | **Session markers** (desktop app) | `🟢` marks the one live session of each chain, `🔵` a finished one waiting only for your push or check, no emoji an older part. A hook refuses a new session with a bad title. |
@@ -277,7 +277,23 @@ The hub assumes agents make mistakes and puts hard limits in code, not only in p
   that leak internal hub ids. It also blocks writes outside the configured `write_roots`. Wrappers do not hide a
   command: `bash -c`, `powershell -Command`, `cmd /c`, `Start-Process`, `nohup`/`setsid` and the hub's own hidden
   launcher (`tools/start-hidden.*`, whose wrapped command is judged by every rule; a look-alike launcher is denied).
-- **Tested:** `python tools/guard_test.py` runs 279 cases across 97 command families (deny and allow) and
+- **Allowlists where a denylist would leak (fail closed):** the hidden launcher starts only programs named in
+  `control/hub-config.json` → `resources.launcher_allow` (default `node npm npx pnpm yarn python python3 py`, by
+  bare name; shells, `cmd /k`, `env`, `find`, `xargs`, `git`, `rm` and other command runners are refused even if
+  listed; `npx` only for a tool already in the project's `node_modules/.bin`); `git -c` accepts only display keys
+  (`color.*`, `core.quotepath`, `advice.*` …); `git config` may write only a short list of local convenience keys;
+  `GIT_*` variables only `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_EDITOR=true`;
+  files that git (`--output`, `format-patch -o`) or a launched command (its log, `>` redirections) writes go only
+  under the hub's `tmp/`, `results/`, `worktrees/`, the system temp directory or a registered repository.
+- **What the guard refuses, and what that costs:** anything it cannot read — a program, git option or wrapped
+  command computed by `$(...)`, backticks, `$VAR`, `%VAR%` or a PowerShell `& (expr)`; inline code
+  (`python -c`, `node -e`); a script fed to a shell on stdin (`… | sh`) or sourced (`source x.sh`); a script or
+  interpreter run inside a command substitution; `find -exec`/`-delete`; git long options are matched by any
+  prefix git accepts (`--forc` = `--force`). The known cost: commands that build their arguments are refused
+  too — `git add "$f"`, `git checkout -b "feat/$N"`, `source .venv/bin/activate`. Write the command with literal
+  paths and names (one command per file if needed), call a virtualenv's `bin/python` directly, and put longer
+  logic in a script file under `tmp/` that you run by its path.
+- **Tested:** `python tools/guard_test.py` runs 459 cases across 120 command families (deny and allow) and
   checks that the launcher allow rules in `.claude/settings.json` name only the literal `tools/start-hidden.*`.
 - **Stands are yours to keep.** `tools/stand_reaper.py` stops only servers the hub's launcher started and
   recorded (`tmp/_hub/stands/`); your own terminals and editors are never touched, even inside `worktrees/`.

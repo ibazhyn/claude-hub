@@ -35,6 +35,19 @@ tools/start-hidden.sh / .ps1, Start-Process, cmd `start`, nohup / setsid):
     Invoke-Expression (also when piped), wsl, start, Start-Process or a hidden launcher; a wildcard as the
     program; a git alias set with -c alias.*. $PWD / $HOME / $env:USERPROFILE are resolved, not refused.
     The ps1 launcher's -CommandLine is judged by every rule (git, rm -r, rd /s, Remove-Item -Recurse);
+  * allowlists, fail closed: the hidden launchers start only programs in control/hub-config.json ->
+    resources.launcher_allow (bare names; LAUNCHER_NEVER - shells, env, find, xargs, git, rm ... - can never be
+    added; cmd.exe /c only around allowed programs; no inline code, scripts only inside the hub / a registered
+    repository / temp, npx only for a tool in node_modules/.bin, logs and redirections only in output roots);
+    `git -c` only SAFE_GIT_C keys, no --config-env, --exec-path=, --git-dir / --work-tree outside the roots;
+    `git config` writes only SAFE_GIT_CONFIG_WRITE keys of the local repository; GIT_* environment only
+    SAFE_GIT_ENV; git --output / format-patch -o only into output roots (never .git / .claude); git long
+    options matched by every unique prefix git accepts (--forc = --force); send-pack / http-push,
+    --upload-pack / --receive-pack / --exec, submodule foreach, bisect run;
+  * code it cannot read: inline code (python -c, node -e, perl -e ...), a shell reading its script from stdin
+    (`... | sh`), source / . of a script, a shell alias, find -exec / -delete, PowerShell & (expr) /
+    [scriptblock]::Create / Set-Alias, and - inside a command substitution or a PowerShell (...) group - any
+    script, interpreter or project runner (sh x.sh, python x.py other than this hub's tools/*.py, npm, make);
   * with the Hub Network enabled (control/hub-config.json -> network, push_policy coordination): from inside
     the coordination clone any push other than the plain `git push origin <network.repo.branch>`. Commits in
     that clone may carry network ids; product repositories keep every rule above.
@@ -82,6 +95,36 @@ HUB_STATE_DIRS = ("control", "project", "tasks", "results", "context", "archive"
                   "tools")
 POSIX_SHELLS = ("bash", "sh", "zsh", "dash", "ksh", "ash", "fish")
 PS_SHELLS = ("powershell", "pwsh")
+# The hidden launchers (tools/start-hidden.*) start ONLY these programs (allowlist, fail closed). Override:
+# control/hub-config.json -> resources.launcher_allow (a list of bare program names). Names in
+# LAUNCHER_NEVER are refused even when listed there: they run other programs or arbitrary code.
+LAUNCHER_ALLOW_DEFAULT = ("node", "npm", "npx", "pnpm", "yarn", "python", "python3", "py")
+LAUNCHER_NEVER = frozenset(POSIX_SHELLS + PS_SHELLS + (
+    "cmd", "env", "find", "busybox", "toybox", "stdbuf", "watch", "chronic", "unbuffer", "parallel", "xargs",
+    "nohup", "setsid", "nice", "ionice", "taskset", "flock", "timeout", "time", "sudo", "doas", "su", "runuser",
+    "script", "eval", "exec", "command", "builtin", "wsl", "start", "git", "rm", "rmdir", "rd", "del", "erase",
+    "perl", "ruby", "php", "lua", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec", "forfiles",
+    "schtasks", "at", "make", "gmake", "awk", "gawk", "sed", "ssh", "scp", "curl", "wget"))
+# Interpreters that run inline code (-c / -e ...) the guard cannot read.
+INLINE_CODE = {
+    "python": ("-c",), "python3": ("-c",), "py": ("-c",), "pythonw": ("-c",),
+    "node": ("-e", "--eval", "-p", "--print"), "deno": ("eval",), "bun": ("-e", "--eval", "-p", "--print"),
+    "perl": ("-e", "-E"), "ruby": ("-e",), "php": ("-r",), "lua": ("-e",), "osascript": ("-e",),
+}
+SCRIPT_EXT = (".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs", ".ts",
+              ".pl", ".rb", ".php", ".vbs", ".jse", ".wsf", ".hta")
+# -c keys a read-only git command may carry; every other -c / --config-env is refused (some run commands:
+# core.fsmonitor, core.pager, diff.external, core.sshCommand, include.path ...).
+SAFE_GIT_C = re.compile(r"(?i)^(?:color\.[\w.-]+|core\.quotepath|core\.autocrlf|core\.safecrlf|core\.longpaths|"
+                        r"advice\.[\w.-]+|column\.[\w.-]+|i18n\.[\w.-]+|log\.date|log\.decorate)$")
+# `git config` keys a command may write (local repository only); everything else is refused.
+SAFE_GIT_CONFIG_WRITE = re.compile(r"(?i)^(?:color\.[\w.-]+|core\.quotepath|core\.autocrlf|core\.safecrlf|"
+                                   r"core\.longpaths|core\.filemode|advice\.[\w.-]+|column\.[\w.-]+|i18n\.[\w.-]+|"
+                                   r"push\.autosetupremote|push\.default|init\.defaultbranch|rerere\.enabled|"
+                                   r"branch\.[^.]+\.description)$")
+# GIT_* environment a command may set (exact values); every other GIT_* assignment is refused.
+SAFE_GIT_ENV = {"GIT_PAGER": ("cat", ""), "GIT_TERMINAL_PROMPT": ("0",), "GIT_OPTIONAL_LOCKS": ("0",),
+                "GIT_EDITOR": ("true", ":"), "GIT_MERGE_AUTOEDIT": ("no",)}
 
 RULE = ("The subject names the product change: the repository's convention (project/CONVENTIONS.md), else "
         "'type(scope): outcome'. The Session id belongs in the result file, not in git. See "
@@ -176,6 +219,14 @@ class Ctx(object):
         path = repo.get("local_path") if net.get("enabled") is True else None
         self.coord = norm(msys(os.path.expanduser(path))) if isinstance(path, str) and path.strip() else None
         self.coord_branch = str(repo.get("branch") or "main")
+        res = cfg.get("resources") if isinstance(cfg.get("resources"), dict) else {}
+        allow = res.get("launcher_allow")
+        if not isinstance(allow, list):
+            allow = LAUNCHER_ALLOW_DEFAULT
+        self.launcher_allow = frozenset(base_cmd(str(a)) for a in allow
+                                        if isinstance(a, str) and a.strip()) - LAUNCHER_NEVER
+        self.launch = 0      # > 0 while judging what a hidden launcher starts
+        self.sub_depth = 0   # > 0 while judging a command substitution / PowerShell (...) group
 
     def in_coord(self, base):
         return bool(self.coord) and is_within(base, self.coord)
@@ -780,6 +831,15 @@ def split_ps(text, subs):
             sp.words.append(Word("&"))
             i += 1
             continue
+        if c == "(" and (sp.words or sp.in_word):
+            # A parenthesised group inside a command - `git status (bash x.sh)`, `& ('gi'+'t') push`,
+            # `[Math]::Max(1, 2)` - runs first and hands its value on: a substitution, judged as one (and a
+            # computed program behind & / . is refused).
+            inner, k = read_balanced(text, i + 1, "ps")
+            subs.append(inner)
+            sp.add(SUB % (len(subs) - 1))
+            i = k
+            continue
         if c in "(){}":
             sp.end_cmd()
             i += 1
@@ -812,6 +872,10 @@ def split_cmd(text):
             continue
         if c == "\n":
             sp.end_cmd()
+            i += 1
+            continue
+        if c == "&" and sp.in_word and i and text[i - 1] in "<>" and not text.startswith("&&", i):
+            sp.add(c)   # 2>&1: a redirection, not a command separator
             i += 1
             continue
         if c in "&|":
@@ -932,6 +996,19 @@ def skip_prefixes(words, i):
                 i += 2 if words[i] in ("-s", "-k") else 1
             i += 1
             continue
+        # Command runners: the command after their options runs - judge it.
+        if w in ("stdbuf", "chronic", "unbuffer", "busybox", "toybox", "ionice", "caffeinate"):
+            i += 1
+            valued = {"stdbuf": ("-i", "-o", "-e"), "ionice": ("-c", "-n", "-p", "-P", "-u")}.get(w, ())
+            while i < len(words) and words[i].startswith("-"):
+                i += 2 if words[i] in valued else 1
+            continue
+        if w == "taskset":
+            i += 1
+            while i < len(words) and words[i].startswith("-"):
+                i += 1
+            i += 1   # the CPU mask
+            continue
         break
     return i
 
@@ -943,6 +1020,7 @@ def analyze(text, dialect, ctx, depth):
         text = extract_heredocs(text, ctx.bodies)
     if AUTHOR_ENV.search(text) or (dialect == "ps" and AUTHOR_ENV_PS.search(text)):
         deny(AUTHOR_MSG)
+    text_checks(text, dialect, ctx)
     subs = []
     if dialect == "bash":
         cmds = split_bash(text, subs)
@@ -952,8 +1030,58 @@ def analyze(text, dialect, ctx, depth):
         cmds = split_cmd(text)
     for words in cmds:
         analyze_simple(words, dialect, ctx, subs, depth)
-    for inner in subs:
-        analyze(inner, dialect, ctx, depth + 1)
+    ctx.sub_depth += 1
+    try:
+        for inner in subs:
+            analyze(inner, dialect, ctx, depth + 1)
+    finally:
+        ctx.sub_depth -= 1
+
+
+PS_ENV_GIT = re.compile(r"(?i)\$env:(GIT_\w+)\s*[+]?=\s*(?:'([^']*)'|\"([^\"$`]*)\"|(\S*))")
+PS_ENV_ITEM_GIT = re.compile(r"(?i)\b(?:set-item|si|new-item|ni|set-content|sc|add-content|ac)\b[^;|\n]*\benv:\\?GIT_|"
+                             r"SetEnvironmentVariable\(\s*['\"]GIT_")
+CMD_SET_GIT = re.compile(r"(?i)(?:^|[&|(\s])set\s+\"?(GIT_\w+)=([^\"&|\r\n]*)")
+PS_SCRIPTBLOCK = re.compile(r"(?i)\[(?:System\.Management\.Automation\.)?scriptblock\]\s*::\s*Create\b|"
+                            r"\.InvokeCommand\s*\.\s*(?:InvokeScript|NewScriptBlock)\b")
+PS_ALIAS = re.compile(r"(?i)(?:^|[\s;|{(])(?:set-alias|new-alias|sal|nal)\b")
+PS_DIR_DELETE = re.compile(r"(?i)\[(?:System\.)?IO\.(?:Directory|DirectoryInfo)\]\s*::\s*Delete\s*\(\s*(?:'([^']*)'|\"([^\"$`]*)\")?")
+
+
+def git_env_ok(name, value):
+    return name.upper() in SAFE_GIT_ENV and value.strip().strip("'\"") in SAFE_GIT_ENV[name.upper()]
+
+
+GIT_ENV_MSG = ("setting %s for git is blocked: git environment variables (GIT_DIR, GIT_CONFIG_*, GIT_SSH_COMMAND, "
+               "GIT_EXEC_PATH ...) redirect git or make it run other commands, out of sight of every rule. Only "
+               "GIT_PAGER=cat, GIT_TERMINAL_PROMPT=0, GIT_OPTIONAL_LOCKS=0, GIT_EDITOR=true and "
+               "GIT_MERGE_AUTOEDIT=no are allowed.")
+
+
+def text_checks(text, dialect, ctx):
+    """Whole-text checks for constructs the word splitter cannot see as such."""
+    if dialect == "ps":
+        for m in PS_ENV_GIT.finditer(text):
+            val = next((g for g in m.groups()[1:] if g is not None), "")
+            if not git_env_ok(m.group(1), val):
+                deny(GIT_ENV_MSG % ("$env:" + m.group(1)))
+        if PS_ENV_ITEM_GIT.search(text):
+            deny(GIT_ENV_MSG % "a GIT_* variable")
+        if PS_SCRIPTBLOCK.search(text):
+            deny("a script block built from a string ([scriptblock]::Create, InvokeScript) runs text the guard "
+                 "cannot check - write the commands out literally.")
+        if PS_ALIAS.search(text):
+            deny("defining an alias (Set-Alias / New-Alias) hides the command that actually runs - call the "
+                 "program by its own name.")
+        for m in PS_DIR_DELETE.finditer(text):
+            target = m.group(1) if m.group(1) is not None else m.group(2)
+            if target is None:
+                deny("[IO.Directory]::Delete with a computed path cannot be checked - %s." % LITERAL_FORM)
+            check_delete([target], ctx, "[IO.Directory]::Delete")
+    elif dialect == "cmd":
+        for m in CMD_SET_GIT.finditer(text):
+            if not git_env_ok(m.group(1), m.group(2)):
+                deny(GIT_ENV_MSG % m.group(1))
 
 
 def git_launch(raw, words, i, depth):
@@ -984,6 +1112,8 @@ def launcher_kind(word):
         return "sh"
     if b.endswith("start-hidden.ps1"):
         return "ps1"
+    if "start-hidden" in b:   # start-hidden, start-hidden.sh.bak ...: a look-alike, judged (and refused) as one
+        return "ps1" if ".ps1" in b else "sh"
     return None
 
 
@@ -996,6 +1126,232 @@ def resolve_dir(word, ctx):
         return None
     s = msys(s)
     return norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+
+
+PATHEXT_SHADOW = ("", ".exe", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+                  ".msc")
+PKG_SUB_DENY = ("dlx", "create", "init", "add", "install", "i", "ci", "remove", "rm", "uninstall", "un", "publish",
+                "link", "ln", "unlink", "patch", "patch-commit", "up", "update", "upgrade", "import", "env", "setup",
+                "self-update", "global", "explore", "edit", "rebuild", "rb", "audit", "pack", "deploy", "exec-env",
+                "node", "set", "config", "c", "plugin", "policies", "workspaces", "workspace", "recursive", "-r")
+NPM_SUB_OK = ("run", "run-script", "rum", "urn", "start", "test", "t", "tst", "restart", "stop", "exec", "x")
+PKG_DIR_OPTS = ("--prefix", "-c", "--call", "-C", "--dir", "--cwd", "-w", "--workspace-root", "--workspace",
+                "--workspaces", "-ws", "--filter", "-F", "--global", "-g", "--location", "--userconfig",
+                "--globalconfig", "--node-options", "--script-shell", "--shell")
+
+
+def with_pwd(word, cwd):
+    """Replace $PWD / ${PWD} / $pwd / $(pwd) in a word by `cwd` (the guard knows the directory; the hook
+    process's own PWD variable would be the wrong one)."""
+    return re.sub(r"\$\{PWD\}|\$\(pwd\)|(?i:\$pwd)(?![A-Za-z0-9_])", lambda m: cwd.replace("\\", "/"), str(word))
+
+
+def inside_code_roots(word, ctx):
+    """A script path the launcher may run: inside the hub, a registered repository or the system temp
+    directory, never inside .git. -> True / False."""
+    # $PWD was expanded by the shell that ran the launcher, in the directory before the launch.
+    s = expand(with_pwd(word, ctx.cwds[-2] if len(ctx.cwds) > 1 else ctx.cwds[-1]))
+    if s is None:
+        return False
+    s = msys(s)
+    p = norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+    if ".git" in re.split(r"[\\/]", p):
+        return False
+    roots = [norm(HUB)] + temp_roots() + [norm(msys(r)) for r in ctx.write_roots]
+    return any(is_within(p, r) for r in roots)
+
+
+def check_output_path(word, ctx, what):
+    """A file a command writes by itself (a launcher log, a redirection inside a launched command line, git
+    --output): only the hub's tmp/ results/ worktrees/, the system temp directory or a registered repository,
+    never inside .git or .claude."""
+    s = expand(str(word).strip().strip("'\""))
+    if s is None or nonliteral(word):
+        deny("%s '%s' is not a literal path, so where it writes cannot be checked - %s." % (what, shown(word),
+                                                                                            LITERAL_FORM))
+    s = msys(s)
+    p = norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+    parts = [x.lower() for x in re.split(r"[\\/]", p)]
+    roots = [norm(os.path.join(HUB, d)) for d in ("tmp", "results", "worktrees")] + temp_roots() + \
+        [norm(msys(r)) for r in ctx.write_roots]
+    if ".git" in parts or ".claude" in parts or not any(is_within(p, r) for r in roots):
+        deny("%s '%s' is blocked: a command may write files only under the hub's tmp/, results/ or worktrees/, "
+             "the system temp directory or a registered repository, and never inside .git or .claude." %
+             (what, word))
+
+
+def parse_python(args):
+    """-> (kind, value): kind = code | module | script | info | stdin."""
+    j = 0
+    info = False
+    while j < len(args):
+        a = str(args[j])
+        if a == "-":
+            return "stdin", None
+        if a == "--":
+            j += 1
+            break
+        if a.startswith("--"):
+            if a in ("--version", "--help", "--help-env", "--help-xoptions", "--help-all"):
+                info = True
+            j += 2 if a == "--check-hash-based-pycs" else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            if re.match(r"^-\d", a) or a.startswith("-V:"):   # py -3 / py -3.12 / py -V:3.12
+                j += 1
+                continue
+            k = 1
+            while k < len(a):
+                ch = a[k]
+                if ch == "c":
+                    return "code", None
+                if ch == "m":
+                    val = a[k + 1:] or (str(args[j + 1]) if j + 1 < len(args) else "")
+                    return "module", val
+                if ch in "WX":
+                    if k + 1 == len(a):
+                        j += 1
+                    break
+                if ch in "Vh?":
+                    info = True
+                k += 1
+            j += 1
+            continue
+        return "script", args[j]
+    if j < len(args):
+        return "script", args[j]
+    return ("info", None) if info else ("stdin", None)
+
+
+def parse_node(args):
+    """-> (kind, value): kind = code | script | test | info | stdin."""
+    j = 0
+    while j < len(args):
+        a = str(args[j])
+        if a == "-":
+            return "stdin", None
+        if a == "--":
+            j += 1
+            break
+        name = a.split("=", 1)[0]
+        if name in ("--eval", "--print"):
+            return "code", None
+        if name in ("--test", "--run"):
+            return "test", None
+        if name in ("--version", "--help", "--check", "--v8-options"):
+            return "info", None
+        if a.startswith("--"):
+            j += 2 if a in ("--require", "--import", "--loader", "--experimental-loader", "--input-type",
+                            "--conditions", "--env-file", "--title", "--inspect-port") else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            flags = a[1:]
+            if "e" in flags or "p" in flags:
+                return "code", None
+            if "v" in flags or "h" in flags or "c" in flags:
+                return "info", None
+            j += 2 if flags[-1] in "rC" else 1
+            continue
+        return "script", args[j]
+    if j < len(args):
+        return "script", args[j]
+    return "stdin", None
+
+
+def check_launched(raw, words, dialect, ctx):
+    """What a hidden launcher starts: one program from the allowlist, by bare name, with literal arguments,
+    no inline code, scripts only from the hub / a registered repository, no package downloads. Returns "cmd"
+    when the program is the `cmd.exe /c` wrapper (its inner command line is judged the same way)."""
+    allowed = ", ".join(sorted(ctx.launcher_allow)) or "nothing"
+
+    def fail(why):
+        deny("the hidden launcher starts only programs on its allowlist (control/hub-config.json -> "
+             "resources.launcher_allow; now: %s), named by their bare name with literal arguments: %s; %s."
+             % (allowed, why, LAUNCHER_FORM))
+
+    require_literal(words, "the hidden launcher's command")
+    for k, w in enumerate(raw):   # output redirections: a log file only where logs belong
+        # (an attached target may be quoted - >"C:/x.log" - so the attached form is checked even then)
+        if not getattr(w, "quoted", False) and REDIR_OP.match(w) and ">" in w and not w.endswith("&") \
+                and k + 1 < len(raw):
+            check_output_path(raw[k + 1], ctx, "the launched command's output file")
+        elif REDIR_ATTACHED.match(w) and ">" in w:
+            tgt = re.sub(r"^(?:\d+|&|\*)?(?:>>?|>\|)", "", str(w))
+            if not tgt.startswith("&"):
+                check_output_path(tgt, ctx, "the launched command's output file")
+    if not words:
+        fail("no program")
+    prog = str(words[0])
+    if re.search(r"[\\/:]", prog):
+        fail("'%s' is a path - name the program by its bare name so PATH resolves it" % prog)
+    b = base_cmd(prog)
+    args = [str(a) for a in words[1:]]
+    if b == "cmd" and dialect == "cmd":
+        j = 0
+        while j < len(args) and args[j].lower() in ("/d", "/s", "/q", "/e:on", "/e:off", "/v:off"):
+            j += 1
+        if j >= len(args) or args[j].lower() != "/c" or j + 1 >= len(args):
+            fail("cmd.exe only as `cmd.exe /c \"<allowed program> <args> > <log> 2>&1\"`")
+        return "cmd"
+    if b not in ctx.launcher_allow:
+        fail("'%s' is not on it" % prog)
+    if IS_WIN or dialect == "cmd":
+        wd = ctx.cwds[-1]
+        for ext in PATHEXT_SHADOW:
+            if os.path.isfile(os.path.join(wd, b + ext)):
+                fail("the working directory holds '%s%s', which Windows would run instead of the real %s" %
+                     (b, ext, b))
+    if b in PYTHONS:
+        kind, val = parse_python(args)
+        if kind == "code":
+            fail("inline code (python -c) cannot be checked")
+        if kind == "stdin":
+            fail("python with no script reads its code from stdin")
+        if kind == "module" and str(val).split(".", 1)[0].lower() in ("pip", "pip3", "pipx", "ensurepip", "uv"):
+            fail("python -m %s installs packages from elsewhere" % val)
+        if kind == "script" and not inside_code_roots(val, ctx):
+            fail("the script '%s' is outside the hub, the registered repositories and the temp directory" % val)
+        return None
+    if b == "node":
+        kind, val = parse_node(args)
+        if kind == "code":
+            fail("inline code (node -e / -p) cannot be checked")
+        if kind == "stdin":
+            fail("node with no script reads its code from stdin")
+        if kind == "script" and not inside_code_roots(val, ctx):
+            fail("the script '%s' is outside the hub, the registered repositories and the temp directory" % val)
+        return None
+    if b in ("npm", "pnpm", "yarn", "npx"):
+        pos = []
+        for a in args:
+            if a == "--":
+                break
+            name = a.split("=", 1)[0]
+            if name in PKG_DIR_OPTS or name in ("-y", "--yes", "-p", "--package"):
+                fail("'%s %s' runs a package or a shell command from elsewhere" % (b, a))
+            if not a.startswith("-"):
+                pos.append(a)
+        sub = pos[0].lower() if pos else ""
+        binary = None
+        if b == "npx":
+            binary = pos[0] if pos else ""
+        elif b == "npm":
+            if sub not in NPM_SUB_OK:
+                fail("npm '%s' is not a run/start/test/exec of the project's own scripts" % (sub or "(none)"))
+            if sub in ("exec", "x"):
+                binary = pos[1] if len(pos) > 1 else ""
+        else:
+            if not sub or sub in PKG_SUB_DENY:
+                fail("%s '%s' installs, downloads or changes packages" % (b, sub))
+            if sub in ("exec", "x"):
+                binary = pos[1] if len(pos) > 1 else ""
+        if binary is not None:
+            bindir = os.path.join(ctx.cwds[-1], "node_modules", ".bin")
+            if not binary or re.search(r"[@/\\:]", binary[1:] if binary.startswith("@") else binary) or not any(
+                    os.path.isfile(os.path.join(bindir, binary + e)) for e in ("", ".cmd", ".exe")):
+                fail("'%s' is not a tool installed in the working directory's node_modules/.bin, so %s would "
+                     "download and run a package from the registry" % (binary or "(none)", b))
+    return None
 
 
 def check_launcher(path_word, rest, ctx, subs, depth):
@@ -1013,6 +1369,7 @@ def check_launcher(path_word, rest, ctx, subs, depth):
                  "command it starts cannot be checked - %s." % LAUNCHER_FORM)
         workdir, inner = rest[0], list(rest[2:])
         require_literal(rest[1:], "the hidden launcher's command")
+        check_output_path(rest[1], ctx, "the hidden launcher's log file")
         dialect = "bash"
     else:
         require_literal(rest, "the hidden launcher's -CommandLine")
@@ -1051,13 +1408,16 @@ def check_launcher(path_word, rest, ctx, subs, depth):
         deny("the hidden launcher's working directory '%s' is not a literal path, so the command it starts "
              "cannot be checked - %s." % (workdir, LAUNCHER_FORM))
     ctx.cwds.append(wd)
+    ctx.launch += 1
     try:
         if inner is not None:
             analyze_simple(inner, dialect, ctx, subs, depth + 1)
         else:
-            # Win32_Process.Create runs the line as is: every rule applies (git, rm, rd /s, wrappers, start).
+            # Win32_Process.Create runs the line as is: every program in it must be on the launcher's
+            # allowlist (cmd.exe /c only as a wrapper of one), and every other rule applies too.
             analyze(named["commandline"], "cmd", ctx, depth + 1)
     finally:
+        ctx.launch -= 1
         ctx.cwds.pop()
 
 
@@ -1116,6 +1476,67 @@ def check_start_process(args, ctx, depth):
         ctx.cwds.pop()
 
 
+def check_git_env(words):
+    """Bash assignments (FOO=1 cmd, env FOO=1 cmd, export FOO=1): GIT_* only from the safe list."""
+    for w in words:
+        m = re.match(r"^(GIT_[A-Za-z0-9_]*)\+?=(.*)$", str(w), re.S)
+        if m and not git_env_ok(m.group(1), m.group(2)):
+            deny(GIT_ENV_MSG % m.group(1))
+
+
+SUB_RUNNERS = ("deno", "bun", "perl", "ruby", "php", "lua", "osascript", "wscript", "cscript", "mshta", "make",
+               "gmake", "npm", "npx", "pnpm", "yarn", "rscript", "java", "dotnet", "go", "cargo", "gradle",
+               "gradlew", "mvn", "mvnw", "ant", "rake", "invoke-command", "icm", "start-job", "sajb")
+
+
+def check_code_runner(cmd, prog, args, dialect, ctx, fed):
+    """Inline code (-c / -e ...) anywhere; inside a substitution also any script or interpreter run."""
+    kind = None
+    if cmd in PYTHONS:
+        kind, val = parse_python([str(a) for a in args])
+    elif cmd == "node":
+        kind, val = parse_node([str(a) for a in args])
+    elif cmd in INLINE_CODE:
+        flags = INLINE_CODE[cmd]
+        for a in args:
+            a = str(a)
+            if a == "--":
+                break
+            if a.split("=", 1)[0] in flags or (a.startswith("-") and not a.startswith("--") and
+                                               any(len(f) == 2 and f[1] in a[1:] for f in flags)):
+                kind = "code"
+                break
+    if kind == "code":
+        deny("inline code handed to %s (-c / -e / eval) cannot be checked by the guard. Write the code to a file "
+             "under the hub's tmp/ and run that file, or run the commands themselves." % cmd)
+    if not ctx.sub_depth or ctx.launch:
+        return
+    why = None
+    if cmd in PYTHONS:
+        ok = kind == "info" or (kind == "script" and is_hub_tool(val, ctx))
+        why = None if ok else "python runs code other than one of this hub's own tools/*.py"
+    elif cmd == "node":
+        why = None if kind == "info" else "node runs a script"
+    elif cmd in SUB_RUNNERS:
+        why = "%s runs project scripts or code" % cmd
+    elif str(prog).lower().endswith(SCRIPT_EXT):
+        why = "'%s' is a script" % prog
+    elif re.search(r"[\\/]", str(prog)) and cmd != "git":
+        why = "'%s' is a program given by a path" % prog
+    if why:
+        deny("a command substitution runs a script or an interpreter (%s), and whatever it does rides on the "
+             "command around it unseen. Run it as a command of its own." % why)
+
+
+def is_hub_tool(word, ctx):
+    s = expand(str(word))
+    if s is None:
+        return False
+    s = msys(s)
+    p = norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+    return os.path.dirname(p) == norm(os.path.join(HUB, "tools")) and p.endswith(".py")
+
+
 def check_hub_tool(args, ctx):
     """`--apply` of the hub's cleanup tools is the main session's job (CLAUDE.md §20): denied in a subagent."""
     if not ctx.subagent:
@@ -1147,19 +1568,58 @@ def check_program(words, i, dialect):
 def analyze_simple(words, dialect, ctx, subs, depth):
     herestrings = []
     raw = words
-    if dialect in ("bash", "ps"):
+    if dialect in ("bash", "ps") or ctx.launch:
         words, herestrings = strip_redirections(words)
+    if ctx.launch and check_launched(raw, words, dialect, ctx) != "cmd":
+        return
     i = 0
     if dialect == "bash":
         while i < len(words) and ASSIGN.match(words[i]):
             i += 1
+        if i < len(words) and words[i] in (".", "source") and not getattr(words[i], "quoted", False):
+            deny("sourcing a script (source / .) runs code the guard cannot check. Run the commands themselves, "
+                 "or call the tool directly (a virtualenv: its bin/python, not `source .../activate`).")
     i = skip_prefixes(words, i)
+    check_git_env(words[:i])
     if i >= len(words):
         return
     check_program(words, i, dialect)
+    if dialect == "cmd" and not getattr(words[i], "quoted", False) and re.search(r"[\\/:]", words[i]):
+        # CreateProcess resolves an unquoted spaced path: C:/Program Files/x/rm.exe -rf ... runs rm.exe.
+        for n in range(1, min(7, len(words) - i)):
+            cand = Word(" ".join(words[i:i + n + 1]))
+            if re.search(r"(?i)\.(?:exe|com|bat|cmd)$", cand):
+                cand.quoted = True
+                analyze_simple(list(words[:i]) + [cand] + list(words[i + n + 1:]), dialect, ctx, subs, depth)
+                break
     cmd = base_cmd(words[i])
     args = words[i + 1:]
     heredocs = [int(k) for a in args for k in HEREDOC_REF.findall(a)]
+    if cmd in ("export", "declare", "typeset", "readonly", "local", "setx"):
+        check_git_env([a for a in args if not a.startswith("-")] if cmd != "setx" else
+                      ["%s=%s" % (args[0], args[1])] if len(args) >= 2 else [])
+    check_code_runner(cmd, words[i], args, dialect, ctx, bool(heredocs or herestrings))
+    if cmd == "find":
+        for a in args:
+            if a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"):
+                deny("find %s runs a command or deletes/writes files for every match, out of sight of every rule. "
+                     "List the matches with find, then act on literal paths." % a)
+    if dialect == "bash" and (cmd == "alias" and any("=" in a for a in args) or
+                              cmd == "shopt" and "expand_aliases" in args):
+        deny("defining a shell alias hides the command that actually runs - call the program by its own name.")
+    if cmd in ("cp", "copy", "xcopy", "robocopy", "mv", "move", "copy-item", "cpi", "move-item", "mi", "ln",
+               "install", "rsync", "new-item", "ni") and any("start-hidden" in str(a).lower() for a in args):
+        deny("copying or linking the hidden launcher makes a look-alike that the launcher rules no longer pin. "
+             "Run the hub's own tools/start-hidden.* from the hub root.")
+    if cmd == "watch":
+        j = 0
+        while j < len(args) and args[j].startswith("-"):
+            j += 2 if args[j] in ("-n", "--interval") else 1
+        require_literal(args[j:], "the command handed to watch")
+        analyze(" ".join(args[j:]), "bash", ctx, depth + 1)
+        return
+    if cmd in ("send-pack", "git-send-pack", "git-receive-pack", "git-upload-pack", "git-http-push"):
+        deny("%s talks to a remote directly, outside the push rules. Use a plain `git push`." % cmd)
 
     if cmd in ("cd", "pushd", "chdir", "set-location", "sl", "push-location"):
         track_cd(args, ctx)
@@ -1176,21 +1636,37 @@ def analyze_simple(words, dialect, ctx, subs, depth):
         check_hub_tool(args, ctx)
     if cmd in POSIX_SHELLS:
         j = 0
+        script = None
+        has_c = stdin_flag = launched = False
         while j < len(args):
             a = args[j]
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+                has_c = True
                 if j + 1 < len(args):
                     require_literal(args[j + 1:j + 2], "the command handed to %s -c" % cmd)
                     analyze(args[j + 1], "bash", ctx, depth + 1)
                 break
+            if a in ("-o", "+o", "-O", "+O"):
+                j += 2
+                continue
             if a.startswith("-") or a.startswith("+"):
+                stdin_flag = stdin_flag or (a.startswith("-") and not a.startswith("--") and "s" in a[1:])
                 j += 1
                 continue
             if launcher_kind(a):
+                launched = True
                 check_launcher(a, args[j + 1:], ctx, subs, depth)
             else:
                 require_literal([a], "the script handed to %s" % cmd)
+                script = a
             break
+        if not has_c and not launched:
+            if (script is None or stdin_flag) and not heredocs and not herestrings:
+                deny("%s with no -c command reads its script from stdin (a pipe such as `... | %s`), which "
+                     "the guard cannot check. Run the commands themselves." % (cmd, cmd))
+            if script is not None and (ctx.sub_depth or ctx.launch):
+                deny("a command substitution runs the script '%s' through %s, and whatever it does rides on "
+                     "the command around it unseen. Run it as a command of its own." % (script, cmd))
         for k in heredocs:
             analyze(ctx.bodies[k], "bash", ctx, depth + 1)
         for h in herestrings:
@@ -1203,11 +1679,17 @@ def analyze_simple(words, dialect, ctx, subs, depth):
                 deny("an encoded PowerShell command cannot be inspected. Run the command in plain text.")
             if len(al) >= 2 and "-command".startswith(al):
                 require_literal(args[j + 1:], "the command handed to %s -Command" % cmd)
+                if [str(x) for x in args[j + 1:j + 2]] == ["-"]:
+                    deny("%s -Command - reads its commands from stdin, which the guard cannot check." % cmd)
                 analyze(" ".join(args[j + 1:]), "ps", ctx, depth + 1)
                 break
-            if al in ("-file", "-f"):
-                if j + 1 < len(args) and launcher_kind(args[j + 1]):
-                    check_launcher(args[j + 1], args[j + 2:], ctx, subs, depth)
+            if al in ("-file", "-f") or (not al.startswith("-") and al.endswith(".ps1")):
+                k = j + 1 if al.startswith("-") else j
+                if k < len(args) and launcher_kind(args[k]):
+                    check_launcher(args[k], args[k + 1:], ctx, subs, depth)
+                elif ctx.sub_depth or ctx.launch:
+                    deny("a command substitution runs a PowerShell script through %s, and whatever it does rides "
+                         "on the command around it unseen. Run it as a command of its own." % cmd)
                 break
         for k in heredocs:
             analyze(ctx.bodies[k], "ps", ctx, depth + 1)
@@ -1353,6 +1835,59 @@ READONLY_GIT = frozenset((
     "check-attr", "cherry", "range-diff", "show-branch"))
 
 
+def opt_is(t, *fulls):
+    """git (parse-options) accepts any unique prefix of a long option: --forc means --force. True when the
+    long option `t` (its name before =) is such a prefix of one of `fulls`."""
+    name = str(t).split("=", 1)[0]
+    return name.startswith("--") and len(name) >= 3 and any(f.startswith(name) for f in fulls)
+
+
+def check_git_location(val, opt, ctx):
+    s = expand(str(val)) if val else None
+    if s is None or nonliteral(val):
+        deny("git %s '%s' is not a literal path - %s." % (opt, shown(val), LITERAL_FORM))
+    s = msys(s)
+    p = norm(s if os.path.isabs(s) else os.path.join(ctx.cwds[-1], s))
+    roots = [norm(HUB)] + temp_roots() + [norm(msys(r)) for r in ctx.write_roots] + ([ctx.coord] if ctx.coord else [])
+    if not any(is_within(p, r) for r in roots):
+        deny("git %s '%s' points outside the hub, the registered repositories and the temp directory. Work in "
+             "a registered repository with git -C <repo> instead." % (opt, val))
+
+
+def check_git_options(sub, rest, ctx):
+    """Options of any git subcommand that write files, run programs or skip hooks."""
+    k = 0
+    while k < len(rest):
+        t = str(rest[k])
+        if t == "--":
+            break
+        name = t.split("=", 1)[0]
+        if opt_is(t, "--no-verify") and len(name) >= 5:
+            deny(HOOKS_MSG)
+        if len(name) >= 4 and opt_is(t, "--upload-pack", "--receive-pack", "--exec"):
+            deny("git %s %s makes git run another program on the remote side or locally. Use the default." %
+                 (sub, t))
+        if sub == "clone" and (t == "-u" or (t.startswith("-u") and not t.startswith("--"))):
+            deny("git clone -u (--upload-pack) runs another program. Use the default.")
+        if sub == "difftool" and (t == "-x" or opt_is(t, "--extcmd") and len(name) >= 5):
+            deny("git difftool --extcmd runs an arbitrary program. Read the diff with git diff.")
+        out = None
+        if len(name) >= 5 and opt_is(t, "--output", "--output-directory"):
+            out = t.split("=", 1)[1] if "=" in t else (rest[k + 1] if k + 1 < len(rest) else "")
+            k += 0 if "=" in t else 1
+        elif sub in ("format-patch", "archive") and t.startswith("-o") and not t.startswith("--"):
+            out = t[2:] or (rest[k + 1] if k + 1 < len(rest) else "")
+            k += 0 if t[2:] else 1
+        if out is not None:
+            check_output_path(out, ctx, "git %s output" % sub)
+        k += 1
+    if sub == "submodule" and any(str(t).lower() == "foreach" for t in rest):
+        deny("git submodule foreach runs a shell command in every submodule, out of sight of every rule. Run "
+             "the git command in each submodule with git -C <path>.")
+    if sub == "bisect" and rest and str(rest[0]).lower() == "run":
+        deny("git bisect run runs a script for every step, out of sight of every rule. Bisect by hand.")
+
+
 def analyze_git(args, dialect, ctx, subs, launch=None):
     """`launch`: how git was reached when not as the plain first word of a top-level command (git_launch)."""
     i = 0
@@ -1364,16 +1899,22 @@ def analyze_git(args, dialect, ctx, subs, launch=None):
             cpath = args[i + 1] if i + 1 < len(args) else None
             i += 2
             continue
-        if a in ("-c", "--config-env"):
+        if a == "-c":
             if i + 1 < len(args):
                 cfgs.append(args[i + 1])
             i += 2
             continue
-        if a.startswith("--config-env="):
-            cfgs.append(a.split("=", 1)[1])
-            i += 1
+        if a == "--config-env" or a.startswith("--config-env="):
+            deny("git --config-env takes a config value from an environment variable, so what git does cannot be "
+                 "checked (core.fsmonitor, core.pager, diff.external ... run commands). Leave git's config alone.")
+        if a.startswith("--exec-path="):
+            deny("git --exec-path=<dir> makes git run its subcommands from another folder. Leave it unset.")
+        if a in ("--git-dir", "--work-tree") or a.startswith("--git-dir=") or a.startswith("--work-tree="):
+            val = a.split("=", 1)[1] if "=" in a else (args[i + 1] if i + 1 < len(args) else "")
+            check_git_location(val, a.split("=", 1)[0], ctx)
+            i += 1 if "=" in a else 2
             continue
-        if a in ("--git-dir", "--work-tree", "--namespace", "--super-prefix", "--attr-source", "--list-cmds"):
+        if a in ("--namespace", "--super-prefix", "--attr-source", "--list-cmds"):
             i += 2
             continue
         if a.startswith("-"):
@@ -1390,10 +1931,15 @@ def analyze_git(args, dialect, ctx, subs, launch=None):
         if key.startswith("alias."):
             deny("a git alias set on the command line (-c %s) hides the git command that actually runs - "
                  "write that command out." % key)
+        if not SAFE_GIT_C.match(key):
+            deny("git -c %s is blocked: a config override can make git run commands (core.fsmonitor, core.pager, "
+                 "diff.external, core.sshCommand, include.path ...) or push differently (remote.*.mirror). Only "
+                 "display keys (color.*, core.quotepath, advice.* ...) may be set with -c." % key)
     if i >= len(args):
         return
     sub = args[i].lower()
     rest = list(args[i + 1:])
+    check_git_options(sub, rest, ctx)
     if sub not in READONLY_GIT:
         # A computed argument could be --force, --hard, -D...: only a commit message may be computed.
         k = 0
@@ -1407,8 +1953,6 @@ def analyze_git(args, dialect, ctx, subs, launch=None):
                 continue
             require_literal([a], "git %s" % sub)
             k += 1
-    if "--no-verify" in rest:
-        deny(HOOKS_MSG)
     base = ctx.cwds[-1]
     if cpath:
         s = expand(cpath)
@@ -1454,7 +1998,7 @@ def g_reset(rest, dialect, ctx, subs, base):
         before, after = toks[:k], toks[k + 1:]
         if after and (not before or (len(before) == 1 and before[0].upper() == "HEAD")):
             return
-    if any(t in ("--hard", "--merge", "--keep") for t in toks):
+    if any(opt_is(t, "--hard", "--merge", "--keep") for t in toks):
         deny("git reset --hard/--merge/--keep is blocked: it discards uncommitted work, and the tree may hold "
              "the user's or a peer's changes. Nothing here is ever reset.")
     deny("git reset is blocked except `git reset [HEAD] -- <paths>`: moving the branch rewrites local history. "
@@ -1489,7 +2033,7 @@ def g_checkout(rest, dialect, ctx, subs, base):
 
 def g_switch(rest, dialect, ctx, subs, base):
     for t in rest:
-        if t in ("--discard-changes", "--force", "-f", "--force-create", "-C", "--orphan") or \
+        if t in ("-f", "-C") or opt_is(t, "--discard-changes", "--force", "--force-create", "--orphan") or \
                 any(ch in short_flags(t) for ch in "fC"):
             deny("git switch %s is blocked: it discards or overwrites work. A plain `git switch <branch>` "
                  "refuses when local changes would be lost - let it." % t)
@@ -1502,8 +2046,8 @@ def g_restore(rest, dialect, ctx, subs, base):
             break
         if t == "--staged":
             staged = True
-        elif t == "--worktree":
-            worktree = True
+        elif t.startswith("--") and t.split("=", 1)[0] not in ("--staged", "--quiet", "--source"):
+            worktree = True   # --worktree, an abbreviation of it, or an option the guard does not know
         else:
             f = short_flags(t)
             staged = staged or "S" in f
@@ -1535,7 +2079,7 @@ def g_reflog(rest, dialect, ctx, subs, base):
 
 
 def g_gc(rest, dialect, ctx, subs, base):
-    if any(t == "--prune" or t.startswith("--prune=") for t in rest):
+    if any(opt_is(t, "--prune") and len(t.split("=", 1)[0]) >= 4 for t in rest):
         deny("git gc --prune is blocked: it deletes unreachable commits that may still be needed. Plain "
              "`git gc` is fine.")
 
@@ -1544,8 +2088,7 @@ def g_push(rest, dialect, ctx, subs, base):
     for t in rest:
         if t == "--":
             continue
-        name = t.split("=", 1)[0].lower()
-        if name in ("--force", "--force-with-lease", "--force-if-includes", "--delete", "--mirror", "--prune"):
+        if opt_is(t, "--force", "--force-with-lease", "--force-if-includes", "--delete", "--mirror", "--prune"):
             deny("git push %s is blocked: it overwrites or deletes remote history." % t)
         if t.startswith("--"):
             continue
@@ -1564,7 +2107,7 @@ def g_branch(rest, dialect, ctx, subs, base):
         if t == "--":
             break
         if t.startswith("--"):
-            force = force or t.split("=", 1)[0] == "--force"
+            force = force or opt_is(t, "--force")
             continue
         f = short_flags(t)
         if any(ch in f for ch in "DMC"):
@@ -1582,7 +2125,7 @@ def g_add(rest, dialect, ctx, subs, base):
             after_dd = True
             continue
         if not after_dd:
-            if t in ("-A", "--all", "-u", "--update", "--no-ignore-removal") or \
+            if t in ("-A", "-u") or opt_is(t, "--all", "--update", "--no-ignore-removal") or \
                     any(ch in short_flags(t) for ch in "Au"):
                 deny("git add %s is blocked: it stages everything, including the user's or a peer's changes. "
                      "Stage explicit task-owned paths: git add -- <paths>." % t)
@@ -1594,18 +2137,55 @@ def g_add(rest, dialect, ctx, subs, base):
 
 
 def g_config(rest, dialect, ctx, subs, base):
-    """Reading user.* or core.hooksPath is fine; writing them is an author override or a hook bypass."""
-    keys = [k for k, t in enumerate(rest) if t.lower() in IDENTITY_KEYS + ("core.hookspath",)]
-    if not keys:
+    """Reading any key is fine. Writing is an allowlist: only display/convenience keys of the local repository
+    (SAFE_GIT_CONFIG_WRITE). Identity keys are an author override, core.hooksPath a hook bypass, and keys such
+    as core.fsmonitor, core.sshCommand, diff.external, alias.*, include.*, filter.*, remote.*.mirror|push run
+    commands or turn the next plain push into a forced one."""
+    read_opts = ("--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "-l",
+                 "--list")
+    plain_opts = ("--local", "--worktree", "--show-origin", "--show-scope", "--name-only", "--null", "-z",
+                  "--includes", "--no-includes", "--bool", "--int", "--bool-or-int", "--path", "--expiry-date",
+                  "--fixed-value", "--global", "--system")
+    valued = ("--type", "--default", "-f", "--file", "--blob", "--comment")
+    pos, reading, unknown, scope = [], False, False, None
+    k = 0
+    while k < len(rest):
+        t = str(rest[k])
+        name = t.split("=", 1)[0]
+        if name in read_opts:
+            reading = True
+        elif name in valued:
+            if name in ("-f", "--file", "--blob"):
+                scope = name
+            k += 0 if "=" in t else 1
+        elif name in plain_opts:
+            if name in ("--global", "--system"):
+                scope = name
+        elif t.startswith("-"):
+            unknown = True   # --add, --unset, --replace-all, --edit, an abbreviation ...: treated as a write
+        else:
+            pos.append(t)
+        k += 1
+    if pos and pos[0].lower() in ("list", "get"):
         return
-    why = HOOKS_MSG if rest[keys[0]].lower() == "core.hookspath" else AUTHOR_MSG
-    writes = ("--unset", "--unset-all", "--replace-all", "--add", "--rename-section", "--remove-section",
-              "--edit", "-e")
-    if any(t in writes for t in rest) or (rest and rest[0].lower() in ("set", "unset", "rename-section",
-                                                                         "remove-section", "edit")):
-        deny(why)
-    if any(not t.startswith("-") for t in rest[keys[0] + 1:]):
-        deny(why)
+    if reading and not unknown:
+        return
+    if pos and pos[0].lower() in ("set", "unset", "rename-section", "remove-section", "edit"):
+        pos = pos[1:]
+        unknown = True
+    if not unknown and len(pos) <= 1:
+        return   # `git config <key>` reads it
+    key = pos[0].lower() if pos else ""
+    if key in IDENTITY_KEYS:
+        deny(AUTHOR_MSG)
+    if key == "core.hookspath":
+        deny(HOOKS_MSG)
+    if scope or not key or not SAFE_GIT_CONFIG_WRITE.match(key) or unknown and not SAFE_GIT_CONFIG_WRITE.match(key):
+        deny("git config writing '%s'%s is blocked: only display and convenience keys of this repository "
+             "(color.*, core.autocrlf, push.autoSetupRemote ...) may be written. Others run commands (core.fsmonitor, "
+             "core.sshCommand, diff.external, alias.*, filter.*, include.*) or turn the next plain push into a "
+             "forced or mirrored one (remote.*.mirror / push). Ask the user to change it." %
+             (key or "(no key)", (" with " + scope) if scope else ""))
 
 
 def g_worktree(rest, dialect, ctx, subs, base):
@@ -1637,6 +2217,13 @@ def g_commit(rest, dialect, ctx, subs, base):
             break
         if t.startswith("--"):
             name, eq, val = t.partition("=")
+            full = [f for f in ("--message", "--file", "--reuse-message", "--reedit-message", "--fixup", "--squash",
+                                "--template", "--amend", "--all", "--author", "--reset-author") if opt_is(name, f)]
+            if full and name not in full:   # an abbreviation (git accepts any unique prefix)
+                if len(full) > 1:
+                    deny("git commit %s is an abbreviation git may read as %s. Write the option out in full."
+                         % (t, " or ".join(full)))
+                name = full[0]
             if name == "--message":
                 if eq:
                     msgs.append(val)
@@ -1769,12 +2356,18 @@ def g_symref(rest, dialect, ctx, subs, base):
              "checkout. Reading it (`git symbolic-ref --short HEAD`) is fine.")
 
 
+def g_sendpack(rest, dialect, ctx, subs, base):
+    deny("git send-pack / http-push / receive-pack update a remote directly, outside the push rules and the "
+         "confirmation they get. Use a plain `git push <remote> <branch>`.")
+
+
 GIT_RULES = {
     "symbolic-ref": g_symref,
     "reset": g_reset, "clean": g_clean, "checkout": g_checkout, "switch": g_switch, "restore": g_restore,
     "stash": g_stash, "rebase": g_rebase, "filter-branch": g_history, "filter-repo": g_history,
     "update-ref": g_history, "prune": g_history, "reflog": g_reflog, "gc": g_gc, "push": g_push,
     "branch": g_branch, "add": g_add, "config": g_config, "worktree": g_worktree, "commit": g_commit,
+    "send-pack": g_sendpack, "http-push": g_sendpack, "receive-pack": g_sendpack,
 }
 
 FALLBACK = [
@@ -1859,6 +2452,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception as e:  # fail open, but leave a trace
+    except Exception as e:  # fail closed: a crashing guard must never wave a call through
         note("unhandled %s: %s" % (type(e).__name__, e))
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "hub safety guard crashed (%s); the call is refused - fix the guard, "
+                                        "see its log" % type(e).__name__}}))
+        sys.stdout.flush()
     sys.exit(0)

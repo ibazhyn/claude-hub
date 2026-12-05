@@ -18,6 +18,12 @@ fi
 WORKDIR=$1; LOG=$2; shift 2
 HUB=$(cd "$(dirname "$0")/.." && pwd)
 PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+# Allowlist (defence in depth; the safety guard checks the same list first): only programs named in
+# control/hub-config.json -> resources.launcher_allow, by bare name. Fails closed when Python is missing.
+if ! $PY "$HUB/tools/hub_resources.py" --launcher-check "$1" >/dev/null 2>&1; then
+  echo "start-hidden: '$1' is not on the launcher allowlist (control/hub-config.json -> resources.launcher_allow) - NOT started." >&2
+  exit 4
+fi
 mkdir -p "$HUB/tmp/_hub"
 FLOOR=${HUB_MIN_FREE_RAM_GB:-$($PY "$HUB/tools/hub_resources.py" --get min_free_ram_gb 2>/dev/null || echo 6)}
 DEADLINE=$(( $(date +%s) + 900 )); WOKE=0

@@ -41,8 +41,21 @@ which is meant to be confirmed.
 - author overrides: `--author`, `-c user.name=…`, `-c user.email=…`, writing `git config user.*`,
   `GIT_AUTHOR_*` / `GIT_COMMITTER_*` variables;
 - `--no-verify`, or pointing `core.hooksPath` elsewhere;
+- config that changes what git runs or where it pushes: `git -c` / `--config-env` other than display keys
+  (`color.*`, `core.quotepath`, `advice.*` …), `git config` writes other than local convenience keys
+  (`push.autoSetupRemote`, `core.autocrlf` …; never `remote.*.mirror|push`, `core.fsmonitor`,
+  `core.sshCommand`, `diff.external`, `alias.*`, `include.*`, `filter.*`, nor `--global`), `GIT_*`
+  environment (only `GIT_PAGER=cat`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_EDITOR=true`),
+  `--exec-path=`, `--git-dir` / `--work-tree` outside the hub and the registered repositories,
+  `--upload-pack` / `--receive-pack` / `--exec`, `send-pack`, `submodule foreach`, `bisect run`;
+- `--output` / `format-patch -o` outside the hub's `tmp/`, `results/`, `worktrees/`, the system temp directory or
+  a registered repository (never into `.git` or `.claude`);
 - recursive deletion of a repository root, a `.git` directory, the home directory, a drive root, or the
   hub's own ledgers.
+Long options count by any prefix git accepts (`--forc` is `--force`). The guard fails closed: a program,
+subcommand or option it cannot read literally — `$(...)`, `$VAR`, `%VAR%`, PowerShell `& (expr)` — is refused,
+and so are legitimate commands that build arguments (`git add "$f"`, `git checkout -b "feat/$N"`). Write the
+paths and names out literally, one command per file when needed.
 Allowed explicitly: `git checkout -b <name>`, `git switch <branch>` / `git switch -c <name>`,
 `git restore --staged <file>` (unstage), `git worktree add`, `git worktree prune`, removal (`--force`
 included) of a temporary worktree — inside the hub's `worktrees/` (QA's `qa-<SESSION-ID>`), or a `hub-wt-*`

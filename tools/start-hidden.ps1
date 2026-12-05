@@ -26,6 +26,33 @@ param(
   [double]$MinFreeGb = -1
 )
 $hub = Split-Path -Parent $PSScriptRoot
+# Allowlist (defence in depth; the safety guard checks the same list first): the program of -CommandLine -
+# or the program inside `cmd.exe /c "..."` - must be named in control/hub-config.json ->
+# resources.launcher_allow, by bare name. Fails closed when Python or the check is unavailable.
+function Get-FirstToken([string]$s) {
+  $s = $s.TrimStart()
+  if ($s.StartsWith('"')) { $e = $s.IndexOf('"', 1); if ($e -lt 0) { return @($s.Substring(1), '') }; return @($s.Substring(1, $e - 1), $s.Substring($e + 1)) }
+  $m = [regex]::Match($s, '^(\S+)\s*(.*)$', 'Singleline')
+  if ($m.Success) { return @($m.Groups[1].Value, $m.Groups[2].Value) }
+  return @('', '')
+}
+$first, $restLine = Get-FirstToken $CommandLine
+if ($first -match '^(?i)cmd(\.exe)?$') {
+  $restLine = $restLine.TrimStart()
+  while ($restLine -match '^(?i)/(d|s|q)\s+(.*)$') { $restLine = $Matches[2] }
+  if ($restLine -notmatch '^(?i)/c\s+(.*)$') { Write-Error "start-hidden: cmd.exe only as cmd.exe /c ""<program> ..."" - NOT started."; exit 4 }
+  $inner = $Matches[1].Trim()
+  if ($inner.StartsWith('"') -and $inner.EndsWith('"')) { $inner = $inner.Substring(1, $inner.Length - 2) }
+  $first, $restLine = Get-FirstToken $inner
+}
+$pyc = Get-Command py -ErrorAction SilentlyContinue
+if ($pyc) { $pyExe = $pyc.Source; $pyPre = @('-3') } else { $pyExe = 'python'; $pyPre = @() }
+$ok = $false
+try { & $pyExe @pyPre (Join-Path $hub 'tools\hub_resources.py') --launcher-check $first *> $null; $ok = ($LASTEXITCODE -eq 0) } catch {}
+if (-not $ok) {
+  Write-Error "start-hidden: '$first' is not on the launcher allowlist (control/hub-config.json -> resources.launcher_allow) - NOT started."
+  exit 4
+}
 $rt = Join-Path $hub 'tmp\_hub'
 New-Item -ItemType Directory -Force -Path $rt | Out-Null
 if ($MinFreeGb -lt 0) {

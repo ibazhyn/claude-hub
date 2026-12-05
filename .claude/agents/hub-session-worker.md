@@ -37,8 +37,7 @@ context, never create future Sessions, never edit another Session's task or resu
   one holder per working tree. A Session whose MD sends it into its own worktree claims nothing there.
 - **Every timestamp you write** — the lock's `started_at`, CLAIM and RELEASE lines, the result's
   `started_at` / `finished_at` — is read from the clock at that moment: `date -Iseconds` (Bash),
-  `Get-Date -Format o` (PowerShell) or
-  `python -c "import datetime; print(datetime.datetime.now().astimezone().isoformat(timespec='seconds'))"`.
+  `Get-Date -Format o` (PowerShell) — both pre-approved; inline code such as `python -c` is refused by the guard.
   Never estimate one, never copy one from another line or file.
 - Write the skeleton of your result file `results/<SESSION-ID>.md` now (`03_RESULT_TEMPLATE.md`), status
   `IN_PROGRESS`, one PENDING row per acceptance criterion. **First check that the file does not exist.** If

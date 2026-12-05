@@ -20,9 +20,10 @@
   },
   "ledger_archive_kb": 150,
   "resources": {
-    "_about": "Parallelism sized to RAM (tools/hub_resources.py, CLAUDE.md §19). tier: auto | small | medium | large | xlarge. override: any limit, e.g. {\"max_stands\": 3}. Env HUB_<LIMIT> wins over both.",
+    "_about": "Parallelism sized to RAM (tools/hub_resources.py, CLAUDE.md §19). tier: auto | small | medium | large | xlarge. override: any limit, e.g. {\"max_stands\": 3}. Env HUB_<LIMIT> wins over both. launcher_allow: the ONLY programs tools/start-hidden.ps1|.sh may start (bare names; the safety guard and both launchers refuse anything else; shells, cmd /k, env, find, xargs, git, rm and other command runners are refused even when listed). Add a dev server or database program here by its bare name, e.g. \"pg_ctl\" - see orchestration/08_SESSIONS_AND_RESOURCES.md.",
     "tier": "auto",
-    "override": {}
+    "override": {},
+    "launcher_allow": ["node", "npm", "npx", "pnpm", "yarn", "python", "python3", "py"]
   },
   "sessions": {
     "_about": "Session titles and sidebar hygiene (CLAUDE.md §17). areas: extra AREA names allowed in session titles besides the repository keys of project/REPOSITORIES.md and 'Hub'. exempt_prefixes: titles of pinned utility sessions that keep their own emoji.",

@@ -108,9 +108,21 @@ throttle scripts.
   (the allow rules match only that form) and with literal arguments:
   `sh tools/start-hidden.sh <dir> <hub>/tmp/<stand>/web.log npm run dev -- --port 4300` /
   `powershell -NoProfile -ExecutionPolicy Bypass -File tools/start-hidden.ps1 -CommandLine 'cmd.exe /c "npm run dev -- --port 4300 > <hub>\tmp\<stand>\web.log 2>&1"' -WorkingDirectory '<dir>'`.
-  The safety guard judges the wrapped command by every rule (a wrapped `git push`, `reset --hard` or
-  `rm -rf` is denied like a bare one), denies a look-alike launcher outside the hub's `tools/` and any
-  argument shape it cannot parse. Each launch is recorded in `tmp/_hub/stands/<pid>.txt` - only recorded
+  **The launchers start only allow-listed programs** (fail closed, checked by the safety guard and again by
+  both launcher scripts): `control/hub-config.json` → `resources.launcher_allow`, default
+  `["node", "npm", "npx", "pnpm", "yarn", "python", "python3", "py"]`. The program is named by its bare name
+  (PATH resolves it; never a path, and never a same-named file in the working directory, which Windows would run
+  first); `cmd.exe /c "…"` is accepted only as a wrapper whose every command is itself allow-listed. Refused even
+  when listed: shells, `env`, `find`, `xargs`, `watch`, `busybox`, `git`, `rm` and other command runners. Within
+  allowed programs: no inline code (`python -c`, `node -e`), scripts only inside the hub, a registered repository
+  or the temp directory, `npm` only `run`/`start`/`test`/`exec`, `pnpm`/`yarn` no `dlx`/`add`/`install`/`create`,
+  `npx` / `npm exec` only for a tool already in the working directory's `node_modules/.bin` (never a registry
+  download). The log file and any `>` redirection must lie under the hub's `tmp/`, `results/`, `worktrees/`, the
+  temp directory or a registered repository. **To add a program** (a database such as `pg_ctl`, another dev
+  server): append its bare name to `resources.launcher_allow` — the user's decision, because the launcher then
+  starts it without a prompt; prefer starting it through a project script (`npm run db`). Every other rule still
+  applies to the wrapped command (a wrapped `git push`, `reset --hard` or `rm -rf` is denied like a bare one); a
+  look-alike launcher outside the hub's `tools/` and any argument shape the guard cannot parse are denied. Each launch is recorded in `tmp/_hub/stands/<pid>.txt` - only recorded
   processes are ever reaped. Never a bare `start`, `Start-Process` without
   `-WindowStyle Hidden`, or a console-less database launcher that opens a window per child. From Python use
   `CREATE_NO_WINDOW` and never `DETACHED_PROCESS` (it voids `CREATE_NO_WINDOW`; every grandchild flashes a

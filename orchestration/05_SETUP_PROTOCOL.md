@@ -222,6 +222,11 @@ Runs right after the hooks above are verified (same turn; nothing here asks the 
 2. **Resource tier:** `<py> tools/hub.py resources --write` → prints total RAM, the tier and its limits and
    stores `tmp/_hub/resources.json`. Leave `resources.tier` at `auto` unless the user wants fewer parallel
    stands (a laptop on battery, a shared machine): then pin a tier or set `resources.override`.
+   **Launcher allowlist:** `resources.launcher_allow` lists the only programs `tools/start-hidden.*` may start
+   (default `node npm npx pnpm yarn python python3 py`). If a registered repository's dev setup needs another
+   program started in the background (a database such as `pg_ctl`, a server binary), ask the user once and add
+   its bare name there only with their yes — the launcher then starts it without a prompt. Shells and command
+   runners are refused even when listed (orchestration/08_SESSIONS_AND_RESOURCES.md § stands).
 3. **Wire every hook at once:** `<py> tools/hub_hooks.py --merge` writes the complete hook set and the
    `NODE_OPTIONS` browser throttle into `.claude/settings.local.json` for the interpreter recorded in
    `control/hub-config.json` → `python_command`, keeping every other key and any hook of the user's own (a
